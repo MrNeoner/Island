@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+LiquidIsland_Setup.exe
+config.json
+.li_wtest
