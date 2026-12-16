@@ -599,6 +599,23 @@ class SpotifyBridge(QObject):
         threading.Thread(target=lambda: self._api("PUT", f"/me/player/repeat?state={sp_mode}"), daemon=True).start()
 
 
+def _disable_win11_dwm_border(hwnd: int):
+    if not hwnd:
+        return
+    try:
+        import ctypes as _ct
+        from ctypes import wintypes as _wt
+        dwm = _ct.windll.dwmapi
+        nc_policy = _ct.c_int(1)
+        dwm.DwmSetWindowAttribute(_wt.HWND(hwnd), 2, _ct.byref(nc_policy), _ct.sizeof(nc_policy))
+        corner = _ct.c_int(1)
+        dwm.DwmSetWindowAttribute(_wt.HWND(hwnd), 33, _ct.byref(corner), _ct.sizeof(corner))
+        border_none = _ct.c_uint(0xFFFFFFFE)
+        dwm.DwmSetWindowAttribute(_wt.HWND(hwnd), 34, _ct.byref(border_none), _ct.sizeof(border_none))
+    except Exception:
+        pass
+
+
 class CustomTrayPopup(QWidget):
     def __init__(self, island):
         super().__init__(None)
@@ -617,6 +634,10 @@ class CustomTrayPopup(QWidget):
         self._w = 224
         self._row_h = 34
         self._pad = 8
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        _disable_win11_dwm_border(int(self.winId()))
 
     def open_at_cursor(self):
         ru = self.island.lang == "ru"
@@ -819,7 +840,8 @@ class BackIconButton(QPushButton):
         if self._hov:
             p.setBrush(self._accent)
             p.setPen(Qt.PenStyle.NoPen)
-            fg = QColor("#FFFFFF")
+            lum = 0.299 * self._accent.red() + 0.587 * self._accent.green() + 0.114 * self._accent.blue()
+            fg = QColor("#0A0A0D") if lum > 165 else QColor("#FFFFFF")
         else:
             p.setBrush(self._bg)
             p.setPen(QPen(self._border, 1.0))
@@ -969,20 +991,42 @@ class SettingsAsciiBanner(QFrame):
         self._mono.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         self._mono.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
         self._items = (
-            ("echoes in the dark", 0.04, 0.14, 8.2, 0.0, False),
-            ("静寂 · silence", 0.56, 0.13, 6.8, 1.4, True),
-            (".:*~", 0.88, 0.18, 9.6, 2.3, False),
-            ("between signals", 0.24, 0.28, 10.4, 0.9, False),
-            ("куда уходит звук", 0.68, 0.30, 7.5, 3.1, True),
-            ("ghost frequency", 0.08, 0.44, 6.4, 2.0, False),
-            ("月光 · moonlight", 0.72, 0.48, 8.8, 4.2, True),
-            ("lost in static", 0.16, 0.66, 9.2, 1.1, False),
-            ("тихий эфир", 0.54, 0.70, 7.2, 3.6, True),
-            (":: drift ::", 0.84, 0.64, 11.0, 0.5, False),
-            ("velvet horizon", 0.05, 0.84, 7.8, 4.8, False),
-            ("影 · afterglow", 0.44, 0.86, 8.5, 2.7, True),
-            ("за гранью шума", 0.76, 0.84, 6.9, 1.8, False),
-            ("夢 · reverie", 0.36, 0.18, 7.4, 5.1, False),
+            ("echoes in the dark", 0.02, 0.09, 8.2, 0.0, False, 1),
+            ("静寂 · silence", 0.34, 0.08, 6.4, 1.4, True, 1),
+            (".:*~", 0.66, 0.10, 10.6, 2.3, False, 0),
+            ("ночной горизонт", 0.86, 0.11, -7.2, 0.7, False, 1),
+            ("夢 · reverie", 0.18, 0.17, 7.1, 5.1, True, 0),
+            ("// 0x00", 0.50, 0.16, 11.4, 3.3, False, 0),
+            ("beyond the glass", 0.76, 0.19, 8.8, 1.9, False, 1),
+            ("between signals", 0.08, 0.25, 10.2, 0.9, False, 1),
+            ("霧 · mist", 0.38, 0.24, -6.5, 4.4, True, 0),
+            ("куда уходит звук", 0.62, 0.26, 7.6, 3.1, True, 2),
+            ("· · · *", 0.92, 0.25, 12.0, 2.6, False, 0),
+            ("phantom pulse", 0.24, 0.33, 9.4, 1.2, False, 0),
+            ("между частот", 0.54, 0.34, -7.8, 5.5, False, 1),
+            ("< ~ ~ >", 0.80, 0.35, 10.8, 0.4, True, 0),
+            ("ghost frequency", 0.04, 0.42, 6.6, 2.0, False, 1),
+            ("残響 · resonance", 0.32, 0.41, 8.0, 3.8, True, 1),
+            ("月光 · moonlight", 0.68, 0.44, 8.9, 4.2, True, 2),
+            ("эхо в пустоте", 0.90, 0.46, -6.9, 1.6, False, 1),
+            ("/// echo", 0.14, 0.54, 11.6, 2.9, False, 0),
+            ("hollow neon", 0.46, 0.55, -8.4, 0.3, False, 0),
+            ("星屑 · stardust", 0.74, 0.56, 7.4, 4.9, True, 1),
+            ("lost in static", 0.06, 0.64, 9.2, 1.1, False, 1),
+            ("тихий эфир", 0.36, 0.66, 7.2, 3.6, True, 2),
+            (":: drift ::", 0.64, 0.63, 11.2, 0.5, False, 0),
+            ("шёпот волны", 0.88, 0.65, -7.5, 2.2, False, 1),
+            ("深海 · abyss", 0.22, 0.73, 6.8, 5.7, True, 0),
+            ("pale wavelength", 0.52, 0.75, 9.8, 1.7, False, 1),
+            ("~^~^~", 0.78, 0.74, -10.2, 3.9, False, 0),
+            ("velvet horizon", 0.03, 0.83, 7.8, 4.8, False, 1),
+            ("影 · afterglow", 0.30, 0.85, 8.5, 2.7, True, 2),
+            ("стеклянный свет", 0.58, 0.84, -7.0, 0.8, False, 1),
+            ("за гранью шума", 0.82, 0.83, 6.9, 1.8, False, 1),
+            ("虚空 · void", 0.16, 0.92, -6.2, 4.1, True, 0),
+            ("<< sync >>", 0.44, 0.93, 10.5, 2.4, False, 0),
+            ("silent orbit", 0.70, 0.92, 8.6, 5.3, False, 1),
+            ("夜風 · night wind", 0.94, 0.91, -7.6, 1.3, True, 0),
         )
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
@@ -1020,21 +1064,26 @@ class SettingsAsciiBanner(QFrame):
         card_c = QColor(th.get("card_bg", "#15171E" if th.get("dark") else "#FFFFFF"))
         is_dark = bool(th.get("dark", False))
         jp_fam = getattr(self.island, "jp_font_family", "")
-        f = QFont(self._mono)
-        if jp_fam:
-            f.setFamilies([self._mono.family(), jp_fam])
-        p.setFont(f)
+        layer_fonts = []
+        for pt_sz in (6.8, 8.0, 9.1):
+            lf = QFont(self._mono)
+            lf.setPointSizeF(pt_sz)
+            if jp_fam:
+                lf.setFamilies([self._mono.family(), jp_fam])
+            layer_fonts.append(lf)
 
-        span_x = w + 180.0
-        for txt, fx, fy, spd, ph, use_acc in self._items:
-            x = ((fx * span_x + self._phase * spd) % span_x) - 90.0
-            y = fy * (h - 24.0) + 14.0 + math.sin(self._phase * 1.05 + ph) * 5.5
-            edge_fade = min(1.0, max(0.0, (x + 70.0) / 85.0), max(0.0, (w + 50.0 - x) / 90.0))
-            tw = 0.62 + 0.38 * math.sin(self._phase * 0.85 + ph)
-            base_a = (96 if use_acc else 72) if is_dark else (104 if use_acc else 76)
-            a = int(base_a * edge_fade * tw)
+        span_x = w + 260.0
+        for txt, fx, fy, spd, ph, use_acc, depth in self._items:
+            x = ((fx * span_x + self._phase * spd) % span_x) - 130.0
+            y = fy * (h - 22.0) + 13.0 + math.sin(self._phase * (0.9 + depth * 0.18) + ph) * (4.0 + depth * 1.4)
+            edge_fade = min(1.0, max(0.0, (x + 100.0) / 100.0), max(0.0, (w + 70.0 - x) / 105.0))
+            tw = 0.58 + 0.42 * math.sin(self._phase * 0.85 + ph)
+            depth_scale = (0.72, 1.0, 1.18)[depth]
+            base_a = ((98 if use_acc else 74) if is_dark else (106 if use_acc else 78)) * depth_scale
+            a = min(220, int(base_a * edge_fade * tw))
             if a <= 3:
                 continue
+            p.setFont(layer_fonts[depth])
             c = QColor(acc) if use_acc else QColor(muted)
             c.setAlpha(a)
             p.setPen(c)
@@ -1236,13 +1285,17 @@ class IslandSettingsWindow(QWidget):
         self.setWindowTitle("Island")
         if not QApplication.windowIcon().isNull():
             self.setWindowIcon(QApplication.windowIcon())
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window | Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.resize(580, 620)
 
         self.spotify.auth_changed.connect(self._on_spotify_auth)
         self._build_ui()
         self.refresh_ui()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        _disable_win11_dwm_border(int(self.winId()))
 
     def animate_open(self):
         self._closing = False
@@ -1531,6 +1584,30 @@ class IslandSettingsWindow(QWidget):
         l_lyr.addWidget(self.lbl_lyr_prev)
         self.lyrics_preview = LyricsPreviewWidget(self.island)
         l_lyr.addWidget(self.lyrics_preview)
+
+        c_lo = make_card(l_lyr)
+        self.lbl_lyr_off = QLabel()
+        self.lbl_lyr_off.setObjectName("secLbl")
+        c_lo.addWidget(self.lbl_lyr_off)
+        off_row = QHBoxLayout()
+        off_row.setSpacing(8)
+        self.btn_lyr_off_m = QPushButton("-0.1s")
+        self.btn_lyr_off_r = QPushButton("0.0s")
+        self.btn_lyr_off_p = QPushButton("+0.1s")
+        for b in (self.btn_lyr_off_m, self.btn_lyr_off_r, self.btn_lyr_off_p):
+            b.setObjectName("ghostBtn")
+            b.setFixedHeight(34)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            off_row.addWidget(b, 1)
+        self.btn_lyr_off_m.clicked.connect(lambda: self._nudge_lyrics_offset(-0.1))
+        self.btn_lyr_off_r.clicked.connect(lambda: self._set_lyrics_offset(0.0))
+        self.btn_lyr_off_p.clicked.connect(lambda: self._nudge_lyrics_offset(0.1))
+        c_lo.addLayout(off_row)
+        self.lbl_lyr_off_hint = QLabel()
+        self.lbl_lyr_off_hint.setObjectName("mutedLbl")
+        self.lbl_lyr_off_hint.setWordWrap(True)
+        c_lo.addWidget(self.lbl_lyr_off_hint)
         l_lyr.addStretch()
 
         p_int, l_int = make_page()
@@ -1664,6 +1741,32 @@ class IslandSettingsWindow(QWidget):
         srow.addWidget(self.btn_pin_opt, 1)
         c_sys.addLayout(srow)
 
+        c_wx = make_card(l_gen)
+        self.lbl_wx = QLabel()
+        self.lbl_wx.setObjectName("secLbl")
+        c_wx.addWidget(self.lbl_wx)
+        self.btn_weather = QPushButton()
+        self.btn_weather.setFixedHeight(36)
+        self.btn_weather.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_weather.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_weather.clicked.connect(self._toggle_weather)
+        c_wx.addWidget(self.btn_weather)
+        wx_row = QHBoxLayout()
+        wx_row.setSpacing(8)
+        self.inp_wx_city = QLineEdit()
+        self.inp_wx_city.setObjectName("inp")
+        self.inp_wx_city.setFixedHeight(34)
+        self.inp_wx_city.setText(getattr(self.island, "weather_city", ""))
+        wx_row.addWidget(self.inp_wx_city, 1)
+        self.btn_wx_save = QPushButton()
+        self.btn_wx_save.setObjectName("ghostBtn")
+        self.btn_wx_save.setFixedHeight(34)
+        self.btn_wx_save.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_wx_save.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_wx_save.clicked.connect(self._save_weather_city)
+        wx_row.addWidget(self.btn_wx_save)
+        c_wx.addLayout(wx_row)
+
         c_upd = make_card(l_gen)
         self.lbl_upd = QLabel()
         self.lbl_upd.setObjectName("secLbl")
@@ -1781,11 +1884,19 @@ class IslandSettingsWindow(QWidget):
             lat = info.get("latest", "")
             self.lbl_upd_status.setText(f"Доступно обновление: {lat}" if ru else f"Update available: {lat}")
         else:
-            ver = getattr(self.island.updater, "current_version", "1.1.0")
+            ver = getattr(self.island.updater, "current_version", "1.2.0")
             self.lbl_upd_status.setText(f"Установлена актуальная версия (v{ver})" if ru else f"You are up to date (v{ver})")
 
     def _toggle_pin(self):
         self.island.toggle_pinned()
+        self.refresh_ui()
+
+    def _toggle_weather(self):
+        self.island.set_weather_enabled(not getattr(self.island, "weather_enabled", True))
+        self.refresh_ui()
+
+    def _save_weather_city(self):
+        self.island.set_weather_city(self.inp_wx_city.text())
         self.refresh_ui()
 
     def _pick_theme(self, k: str):
@@ -1815,6 +1926,15 @@ class IslandSettingsWindow(QWidget):
 
     def _pick_lyrics_style(self, style: str):
         self.island.set_lyrics_style(style)
+        self.refresh_ui()
+
+    def _nudge_lyrics_offset(self, delta: float):
+        cur = float(getattr(self.island, "lyrics_offset", 0.0))
+        self.island.set_lyrics_offset(cur + delta)
+        self.refresh_ui()
+
+    def _set_lyrics_offset(self, val: float):
+        self.island.set_lyrics_offset(val)
         self.refresh_ui()
 
     def _toggle_discord(self):
@@ -1963,14 +2083,27 @@ class IslandSettingsWindow(QWidget):
             }
         )
         self.lbl_lyr_fx_hint.setText(fx_hints.get(lyr_style, ""))
+        off_v = float(getattr(self.island, "lyrics_offset", 0.0))
+        self.lbl_lyr_off.setText("СДВИГ СИНХРОНИЗАЦИИ" if ru else "SYNC OFFSET")
+        self.btn_lyr_off_r.setText(f"{off_v:+.1f}s" if abs(off_v) >= 0.05 else "0.0s")
+        self.lbl_lyr_off_hint.setText(
+            "Если текст спешит — убавь (-), если отстаёт — прибавь (+). Нажми на число для сброса."
+            if ru else
+            "If lyrics are early, decrease (-); if late, increase (+). Click center to reset."
+        )
 
         self.lbl_lg.setText("ЯЗЫК ИНТЕРФЕЙСА" if ru else "LANGUAGE")
         self.lbl_sys.setText("СИСТЕМА И ПОВЕДЕНИЕ" if ru else "SYSTEM & BEHAVIOR")
         self.btn_autostart.setText(("Автозапуск: Вкл" if auto_on else "Автозапуск: Выкл") if ru else ("Autostart: On" if auto_on else "Autostart: Off"))
         pin_on = bool(getattr(self.island, "pinned", True))
         self.btn_pin_opt.setText(("Закреплён: Вкл" if pin_on else "Закреплён: Выкл") if ru else ("Pinned: On" if pin_on else "Pinned: Off"))
+        wx_on = bool(getattr(self.island, "weather_enabled", True))
+        self.lbl_wx.setText("ПОГОДА В ПРОСТОЕ" if ru else "IDLE WEATHER")
+        self.btn_weather.setText(("Погода рядом с часами: Вкл" if wx_on else "Погода рядом с часами: Выкл") if ru else ("Weather near clock: On" if wx_on else "Weather near clock: Off"))
+        self.inp_wx_city.setPlaceholderText("Город (пусто = авто по IP)" if ru else "City (empty = auto by IP)")
+        self.btn_wx_save.setText("Применить" if ru else "Apply")
 
-        ver_now = getattr(self.island.updater, "current_version", "1.1.0")
+        ver_now = getattr(self.island.updater, "current_version", "1.2.0")
         auto_upd_on = bool(getattr(self.island, "auto_check_updates", True))
         self.lbl_upd.setText("ОБНОВЛЕНИЯ (GITHUB)" if ru else "UPDATES (GITHUB)")
         self.btn_upd_check.setText("Проверить обновления" if ru else "Check for updates")
@@ -2026,6 +2159,10 @@ class IslandSettingsWindow(QWidget):
             f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
             app.setFont(f)
 
+        ac_q = QColor(accent)
+        acc_lum = 0.299 * ac_q.red() + 0.587 * ac_q.green() + 0.114 * ac_q.blue()
+        accent_fg = "#0A0A0D" if acc_lum > 165 else "#FFFFFF"
+
         self.setStyleSheet(f"""
         * {{ font-family: "{fam}"; color: {fg}; }}
         QPushButton, QLineEdit {{ outline: none; }}
@@ -2042,7 +2179,7 @@ class IslandSettingsWindow(QWidget):
         #bentoTitle {{ font-size: {fs + 1}px; font-weight: 700; color: {fg}; }}
         #bentoSub {{ font-size: {max(9, fs - 1)}px; color: {muted}; }}
         #inp {{ background: {bg}; color: {fg}; border: 1px solid {border}; border-radius: 10px; padding: 6px 10px; font-size: {fs}px; }}
-        #accentBtn {{ background: {accent}; color: #FFFFFF; border: none; border-radius: 10px; padding: 6px 14px; font-size: {fs}px; font-weight: 600; }}
+        #accentBtn {{ background: {accent}; color: {accent_fg}; border: none; border-radius: 10px; padding: 6px 14px; font-size: {fs}px; font-weight: 600; }}
         #ghostBtn, #closeBtn {{ background: {card}; color: {fg}; border: 1px solid {border}; border-radius: 9px; padding: 4px 12px; font-size: {fs}px; }}
         QScrollBar:vertical {{ background: transparent; width: 5px; }}
         QScrollBar::handle:vertical {{ background: {border}; border-radius: 2px; min-height: 20px; }}
@@ -2052,7 +2189,7 @@ class IslandSettingsWindow(QWidget):
 
         def style_opt(btn: QPushButton, active: bool, pad_l: int = 12):
             if active:
-                btn.setStyleSheet(f"QPushButton{{background:{accent};color:#FFFFFF;border:none;border-radius:10px;padding:6px 10px 6px {pad_l}px;font-size:{fs}px;font-weight:600;outline:none;}}")
+                btn.setStyleSheet(f"QPushButton{{background:{accent};color:{accent_fg};border:none;border-radius:10px;padding:6px 10px 6px {pad_l}px;font-size:{fs}px;font-weight:600;outline:none;}}")
             else:
                 btn.setStyleSheet(f"QPushButton{{background:{card};color:{fg};border:1px solid {border};border-radius:10px;padding:6px 10px 6px {pad_l}px;font-size:{fs}px;font-weight:500;outline:none;}}")
 
@@ -2070,6 +2207,7 @@ class IslandSettingsWindow(QWidget):
             style_opt(b, c == self.island.lang)
         style_opt(self.btn_autostart, auto_on)
         style_opt(self.btn_pin_opt, pin_on)
+        style_opt(self.btn_weather, wx_on)
         style_opt(self.btn_cover_theme, cov_th_on)
         style_opt(self.btn_auto_upd, auto_upd_on)
         style_opt(self.btn_lyrics, lyr_on)

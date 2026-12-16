@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import threading
 import time
@@ -61,7 +62,7 @@ from spotify_bridge import SpotifyBridge, CustomTrayPopup, IslandSettingsWindow,
 
 
 IS_FROZEN = getattr(sys, "frozen", False)
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 GITHUB_REPO = "MrNeoner/Island"
 BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 EXE_DIR = os.path.dirname(sys.executable) if IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
@@ -378,6 +379,12 @@ STRINGS = {
         "toast_title": "Островок скрыт",
         "toast_sub": "Держи курсор у верхнего края 1 сек, чтобы открыть",
         "toast_btn": "Не показывать",
+        "focus_lbl": "Фокус 25/5",
+        "break_lbl": "Перерыв 5м",
+        "timer_done": "Таймер завершён",
+        "focus_done": "Фокус завершён · Перерыв 5м",
+        "break_done": "Перерыв окончен · В дело",
+        "no_lyrics": "Текст для этого трека не найден",
     },
     "en": {
         "tab_music": "Music",
@@ -415,6 +422,12 @@ STRINGS = {
         "toast_title": "Island hidden",
         "toast_sub": "Hold cursor at the top edge for 1s to reveal",
         "toast_btn": "Don't show",
+        "focus_lbl": "Focus 25/5",
+        "break_lbl": "Break 5m",
+        "timer_done": "Timer finished",
+        "focus_done": "Focus done · 5m break",
+        "break_done": "Break over · Back to work",
+        "no_lyrics": "No synced lyrics for this track",
     },
 }
 
@@ -607,6 +620,21 @@ def is_other_app_fullscreen(own_hwnd: int) -> bool:
         return ww >= mw - 2 and wh >= mh - 2 and rect.left <= m.left + 2 and rect.top <= m.top + 2
     except Exception:
         return False
+
+
+def disable_win11_dwm_border(hwnd: int):
+    if not hwnd:
+        return
+    try:
+        dwm = ctypes.windll.dwmapi
+        nc_policy = ctypes.c_int(1)
+        dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 2, ctypes.byref(nc_policy), ctypes.sizeof(nc_policy))
+        corner = ctypes.c_int(1)
+        dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33, ctypes.byref(corner), ctypes.sizeof(corner))
+        border_none = ctypes.c_uint(0xFFFFFFFE)
+        dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 34, ctypes.byref(border_none), ctypes.sizeof(border_none))
+    except Exception:
+        pass
 
 
 def send_ctrl_v():
@@ -1008,6 +1036,7 @@ class LyricsFetcher(QObject):
         self._in_flight: set[str] = set()
         self._lock = threading.Lock()
         self._lrc_re = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
+        self._off_re = re.compile(r"\[offset:\s*([+-]?\d+)\s*\]", re.IGNORECASE)
 
     def _clean_title(self, title: str) -> str:
         t = re.sub(r"\s*[\(\[](?:feat\.?|ft\.?|with|remaster(?:ed)?|live|radio edit|deluxe|explicit|bonus).*?[\)\]]", "", title, flags=re.IGNORECASE)
@@ -1020,13 +1049,21 @@ class LyricsFetcher(QObject):
 
     def _parse_lrc(self, synced: str) -> list[tuple[float, str]]:
         rows: list[tuple[float, str]] = []
+        off_s = 0.0
         for raw in synced.splitlines():
+            om = self._off_re.search(raw)
+            if om:
+                try:
+                    off_s = int(om.group(1)) / 1000.0
+                except Exception:
+                    pass
+                continue
             matches = list(self._lrc_re.finditer(raw))
             if not matches:
                 continue
             text = self._lrc_re.sub("", raw).strip()
             for m in matches:
-                ts = int(m.group(1)) * 60.0 + float(m.group(2))
+                ts = max(0.0, int(m.group(1)) * 60.0 + float(m.group(2)) + off_s)
                 rows.append((ts, text))
         rows.sort(key=lambda x: x[0])
         return rows
@@ -1041,29 +1078,36 @@ class LyricsFetcher(QObject):
                 return None
             return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
-    def _fetch_sync(self, track_key: str, title: str, artist: str, duration: int):
+    def _fetch_sync(self, track_key: str, title: str, artist: str, duration: int, album: str = ""):
         lines: list[tuple[float, str]] = []
         try:
             q_title = self._clean_title(title)
             q_artist = self._clean_artist(artist)
-            params = {"track_name": title, "artist_name": artist}
-            if duration > 0:
-                params["duration"] = str(int(duration))
-            url = "https://lrclib.net/api/get?" + urllib.parse.urlencode(params)
             data = None
-            try:
-                data = self._http_json(url)
-            except Exception:
-                data = None
-
-            if (not data or not data.get("syncedLyrics")) and (q_title != title or q_artist != artist):
-                params2 = {"track_name": q_title, "artist_name": q_artist}
+            attempts = []
+            if album:
+                p_alb = {"track_name": title, "artist_name": artist, "album_name": album}
                 if duration > 0:
-                    params2["duration"] = str(int(duration))
+                    p_alb["duration"] = str(int(duration))
+                attempts.append(p_alb)
+            p_base = {"track_name": title, "artist_name": artist}
+            if duration > 0:
+                p_base["duration"] = str(int(duration))
+            attempts.append(p_base)
+            if q_title != title or q_artist != artist:
+                p_cln = {"track_name": q_title, "artist_name": q_artist}
+                if duration > 0:
+                    p_cln["duration"] = str(int(duration))
+                attempts.append(p_cln)
+
+            for params in attempts:
                 try:
-                    data = self._http_json("https://lrclib.net/api/get?" + urllib.parse.urlencode(params2))
+                    cand = self._http_json("https://lrclib.net/api/get?" + urllib.parse.urlencode(params))
+                    if cand and isinstance(cand, dict) and cand.get("syncedLyrics"):
+                        data = cand
+                        break
                 except Exception:
-                    data = None
+                    pass
 
             if data and isinstance(data, dict) and data.get("syncedLyrics"):
                 lines = self._parse_lrc(data["syncedLyrics"])
@@ -1076,16 +1120,22 @@ class LyricsFetcher(QObject):
                     arr = None
                 if isinstance(arr, list):
                     best = None
-                    best_diff = 9999.0
+                    best_score = 9999.0
+                    qa_low = q_artist.lower()
                     for item in arr:
                         if not isinstance(item, dict) or not item.get("syncedLyrics"):
                             continue
                         idur = float(item.get("duration") or 0)
                         diff = abs(idur - duration) if (duration > 0 and idur > 0) else 0.0
-                        if diff < best_diff:
-                            best_diff = diff
+                        if duration > 0 and idur > 0 and diff > 4.5:
+                            continue
+                        ia = (item.get("artistName") or "").lower()
+                        art_pen = 0.0 if (not qa_low or qa_low in ia or ia in qa_low) else 3.0
+                        score = diff + art_pen
+                        if score < best_score:
+                            best_score = score
                             best = item
-                    if best and best.get("syncedLyrics") and (duration <= 0 or best_diff <= 14.0):
+                    if best and best.get("syncedLyrics"):
                         lines = self._parse_lrc(best["syncedLyrics"])
         except Exception:
             lines = []
@@ -1095,7 +1145,7 @@ class LyricsFetcher(QObject):
             self._in_flight.discard(track_key)
         self.lyrics_ready.emit(track_key, lines)
 
-    def fetch(self, track_key: str, title: str, artist: str, duration: int):
+    def fetch(self, track_key: str, title: str, artist: str, duration: int, album: str = ""):
         if not title:
             return
         with self._lock:
@@ -1108,9 +1158,129 @@ class LyricsFetcher(QObject):
             self._in_flight.add(track_key)
         threading.Thread(
             target=self._fetch_sync,
-            args=(track_key, title, artist, duration),
+            args=(track_key, title, artist, duration, album),
             daemon=True,
         ).start()
+
+
+_CHIME_CACHE: dict[bool, bytes] = {}
+
+
+def _build_chime_wav(soft: bool = False) -> bytes:
+    cached = _CHIME_CACHE.get(soft)
+    if cached is not None:
+        return cached
+    sr = 22050
+    dur = 1.35 if not soft else 1.15
+    n_samples = int(sr * dur)
+    notes = (
+        [(523.25, 0.00, 0.55), (659.25, 0.14, 0.50), (783.99, 0.28, 0.45), (1046.50, 0.42, 0.42)]
+        if not soft else
+        [(440.00, 0.00, 0.48), (554.37, 0.16, 0.44), (659.25, 0.32, 0.42)]
+    )
+    buf = bytearray()
+    for i in range(n_samples):
+        t = i / sr
+        val = 0.0
+        for freq, start, amp in notes:
+            if t >= start:
+                dt = t - start
+                atk = min(1.0, dt / 0.012)
+                env = atk * math.exp(-dt * 4.4)
+                val += amp * env * (0.72 * math.sin(2.0 * math.pi * freq * dt) + 0.22 * math.sin(2.0 * math.pi * freq * 2.0 * dt) + 0.06 * math.sin(2.0 * math.pi * freq * 3.0 * dt))
+        s = max(-1.0, min(1.0, val * 0.55))
+        buf += struct.pack("<h", int(s * 32767))
+    data_sz = len(buf)
+    hdr = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + data_sz, b"WAVE", b"fmt ", 16, 1, 1, sr, sr * 2, 2, 16, b"data", data_sz)
+    wav = hdr + bytes(buf)
+    _CHIME_CACHE[soft] = wav
+    return wav
+
+
+def play_island_chime(soft: bool = False):
+    try:
+        wav = _build_chime_wav(soft)
+        winsound.PlaySound(wav, winsound.SND_MEMORY | winsound.SND_ASYNC)
+    except Exception:
+        pass
+
+
+class WeatherFetcher(QObject):
+    weather_ready = pyqtSignal(dict)
+
+    def __init__(self):
+        super().__init__()
+        self._busy = False
+        self._lat = None
+        self._lon = None
+        self._city_resolved = ""
+        self._last_city_query = ""
+
+    def _get_json(self, url: str, timeout: float = 6.0):
+        req = urllib.request.Request(url, headers={"User-Agent": "Island/1.2.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    def fetch_async(self, custom_city: str = ""):
+        if self._busy:
+            return
+        self._busy = True
+        threading.Thread(target=self._run, args=(custom_city.strip(),), daemon=True).start()
+
+    def _run(self, custom_city: str):
+        try:
+            if custom_city != self._last_city_query:
+                self._lat = None
+                self._lon = None
+                self._last_city_query = custom_city
+            if self._lat is None or self._lon is None:
+                if custom_city:
+                    g_url = "https://geocoding-api.open-meteo.com/v1/search?" + urllib.parse.urlencode({"name": custom_city, "count": "1", "format": "json"})
+                    gd = self._get_json(g_url)
+                    res = (gd or {}).get("results") or []
+                    if res:
+                        self._lat = float(res[0]["latitude"])
+                        self._lon = float(res[0]["longitude"])
+                        self._city_resolved = str(res[0].get("name") or custom_city)
+                if self._lat is None or self._lon is None:
+                    for geo_url in ("http://ip-api.com/json/?fields=status,lat,lon,city", "https://ipapi.co/json/"):
+                        try:
+                            gd = self._get_json(geo_url, timeout=5.0)
+                            if isinstance(gd, dict):
+                                lat = gd.get("lat") if "lat" in gd else gd.get("latitude")
+                                lon = gd.get("lon") if "lon" in gd else gd.get("longitude")
+                                if lat is not None and lon is not None:
+                                    self._lat = float(lat)
+                                    self._lon = float(lon)
+                                    self._city_resolved = str(gd.get("city") or "")
+                                    break
+                        except Exception:
+                            pass
+            if self._lat is None or self._lon is None:
+                return
+            w_url = (
+                "https://api.open-meteo.com/v1/forecast?"
+                + urllib.parse.urlencode({
+                    "latitude": f"{self._lat:.4f}",
+                    "longitude": f"{self._lon:.4f}",
+                    "current": "temperature_2m,weather_code,is_day",
+                })
+            )
+            wd = self._get_json(w_url)
+            cur = (wd or {}).get("current") or {}
+            if "temperature_2m" in cur:
+                self.weather_ready.emit({
+                    "temp": int(round(float(cur["temperature_2m"]))),
+                    "code": int(cur.get("weather_code", 0)),
+                    "is_day": bool(cur.get("is_day", 1)),
+                    "city": self._city_resolved,
+                })
+        except Exception:
+            pass
+        finally:
+            self._busy = False
 
 
 class CoverFallbackFetcher(QObject):
@@ -1331,6 +1501,7 @@ class EdgePeekTab(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
@@ -1339,6 +1510,10 @@ class EdgePeekTab(QWidget):
         self._anim_timer = QTimer(self)
         self._anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._anim_timer.timeout.connect(self._anim_tick)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        disable_win11_dwm_border(int(self.winId()))
 
     def _start_anim(self):
         self._last_t = time.monotonic()
@@ -1478,11 +1653,18 @@ class LiquidIsland(QWidget):
         self.lyrics_style = cfg.get("lyrics_style", "fill")
         if self.lyrics_style not in ("fill", "karaoke", "typewriter"):
             self.lyrics_style = "fill"
+        try:
+            self.lyrics_offset = clamp(float(cfg.get("lyrics_offset", 0.0)), -3.0, 3.0)
+        except Exception:
+            self.lyrics_offset = 0.0
         self.ascii_bg = cfg.get("ascii_bg", "clouds")
         if self.ascii_bg not in ("clouds", "waves", "sakura", "stars", "off"):
             self.ascii_bg = "clouds"
         self.cover_theme_enabled = bool(cfg.get("cover_theme_enabled", False))
         self.auto_check_updates = bool(cfg.get("auto_check_updates", True))
+        self.weather_enabled = bool(cfg.get("weather_enabled", True))
+        self.weather_city = str(cfg.get("weather_city", "") or "").strip()
+        self.weather_data = None
         self._cover_palette = None
         self._ascii_font = QFont(activate_font_family("JetBrains Mono"))
         self._ascii_font.setPointSizeF(6.5)
@@ -1516,6 +1698,7 @@ class LiquidIsland(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
@@ -1523,6 +1706,7 @@ class LiquidIsland(QWidget):
         self.setMouseTracking(True)
         self.resize(self.WIN_W, self.WIN_H)
         self._recenter()
+        disable_win11_dwm_border(int(self.winId()))
 
         self.expanded = False
         self._expanded_at = 0.0
@@ -1577,6 +1761,10 @@ class LiquidIsland(QWidget):
         self.timer_running = False
         self.timer_last_tick = time.monotonic()
         self.timer_finished_flash = 0.0
+        self.timer_focus_mode = False
+        self.timer_focus_phase = "work"
+        self.timer_alert_until = 0.0
+        self.timer_alert_text = ""
 
         self.cpu_pct = 0.0
         self.ram_pct = 0.0
@@ -1596,12 +1784,23 @@ class LiquidIsland(QWidget):
         self.btn_shuffle_rect = QRectF()
         self.btn_repeat_rect = QRectF()
         self.btn_like_rect = QRectF()
+        self.btn_music_lyrics_rect = QRectF()
+        self.music_lyrics_view = False
+        self._lyric_scroll_y = 0.0
+        self._exp_lyric_rects: list[tuple[QRectF, float]] = []
         self.media_liked = False
         self._last_sp_sync_key = ""
         self.spotify = SpotifyBridge(load_config, save_config)
         self.spotify.state_synced.connect(self._on_spotify_synced)
         self.lyrics_fetcher = LyricsFetcher()
         self.lyrics_fetcher.lyrics_ready.connect(self._on_lyrics_ready)
+        self.weather_fetcher = WeatherFetcher()
+        self.weather_fetcher.weather_ready.connect(self._on_weather_ready)
+        self.weather_timer = QTimer(self)
+        self.weather_timer.timeout.connect(self._refresh_weather)
+        self.weather_timer.start(20 * 60 * 1000)
+        if self.weather_enabled:
+            QTimer.singleShot(2200, self._refresh_weather)
         self.cover_fetcher = CoverFallbackFetcher()
         self.cover_fetcher.cover_ready.connect(self._on_fallback_cover)
         self.cover_fetcher.meta_ready.connect(self._on_cover_meta_ready)
@@ -1681,6 +1880,10 @@ class LiquidIsland(QWidget):
         self.edge_timer.timeout.connect(self._check_top_edge_hold)
 
         self._setup_tray()
+        self._bound_screen = None
+        self._bind_screen_signals()
+        QTimer.singleShot(1200, self._recenter)
+        QTimer.singleShot(3500, self._recenter)
 
         if not self.pinned:
             QTimer.singleShot(50, lambda: self._hide_unpinned(instant=True))
@@ -1920,13 +2123,52 @@ class LiquidIsland(QWidget):
         save_config(cfg)
         self._rebuild_tray_menu()
 
-    def _recenter(self):
+    def _bind_screen_signals(self):
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.primaryScreenChanged.connect(self._on_screen_changed)
+                app.screenAdded.connect(self._on_screen_changed)
+                app.screenRemoved.connect(self._on_screen_changed)
+            except Exception:
+                pass
+        self._bind_primary_screen(QApplication.primaryScreen())
+
+    def _bind_primary_screen(self, screen):
+        if self._bound_screen is screen:
+            return
+        if self._bound_screen is not None:
+            try:
+                self._bound_screen.geometryChanged.disconnect(self._recenter)
+                self._bound_screen.logicalDotsPerInchChanged.disconnect(self._recenter)
+            except Exception:
+                pass
+        self._bound_screen = screen
+        if screen is not None:
+            try:
+                screen.geometryChanged.connect(self._recenter)
+                screen.logicalDotsPerInchChanged.connect(self._recenter)
+            except Exception:
+                pass
+
+    def _on_screen_changed(self, *_args):
+        self._bind_primary_screen(QApplication.primaryScreen())
+        self._recenter()
+        QTimer.singleShot(250, self._recenter)
+
+    def _recenter(self, *_args):
         screen = QApplication.primaryScreen()
         if screen:
             geo = screen.geometry()
             x = geo.x() + (geo.width() - self.WIN_W) // 2
             y = geo.y() + self.TOP_MARGIN
-            self.move(x, y)
+            if self.x() != x or self.y() != y:
+                self.move(x, y)
+            if hasattr(self, "peek_tab") and self.peek_tab.isVisible():
+                px = geo.x() + (geo.width() - self.peek_tab.width()) // 2
+                py = geo.y()
+                if self.peek_tab.x() != px or self.peek_tab.y() != py:
+                    self.peek_tab.move(px, py)
 
     def _setup_tray(self):
         pm = QPixmap(64, 64)
@@ -2031,6 +2273,7 @@ class LiquidIsland(QWidget):
             pass
 
     def _periodic_1hz(self):
+        self._recenter()
         self._remember_fg_window()
         if self.expanded and self.mode == "system":
             self._sample_system()
@@ -2113,12 +2356,13 @@ class LiquidIsland(QWidget):
         if self.lyrics_enabled and self.media.get("hasSession"):
             title = (self.media.get("title") or "").strip()
             artist = (self.media.get("artist") or "").strip()
+            album = (self.media.get("album") or "").strip()
             dur = int(self.media.get("duration") or 0)
             key = f"{title}|{artist}"
             self._lyric_track_key = key
             self._lyric_track_started_at = time.monotonic() - 1.5
             if title:
-                self.lyrics_fetcher.fetch(key, title, artist, dur)
+                self.lyrics_fetcher.fetch(key, title, artist, dur, album)
         elif not self.lyrics_enabled:
             self._lyric_cur_idx = -1
             self._lyric_cur_text = ""
@@ -2135,6 +2379,44 @@ class LiquidIsland(QWidget):
         cfg["lyrics_style"] = style
         save_config(cfg)
         self._wake_fast()
+        self.update()
+
+    def set_lyrics_offset(self, offset_s: float):
+        val = round(clamp(float(offset_s), -3.0, 3.0), 2)
+        if abs(val - self.lyrics_offset) < 0.001:
+            return
+        self.lyrics_offset = val
+        cfg = load_config()
+        cfg["lyrics_offset"] = val
+        save_config(cfg)
+        self._wake_fast()
+        self.update()
+
+    def _refresh_weather(self):
+        if self.weather_enabled:
+            self.weather_fetcher.fetch_async(self.weather_city)
+
+    def _on_weather_ready(self, data: dict):
+        self.weather_data = data
+        self.update()
+
+    def set_weather_enabled(self, enabled: bool):
+        self.weather_enabled = bool(enabled)
+        cfg = load_config()
+        cfg["weather_enabled"] = self.weather_enabled
+        save_config(cfg)
+        if self.weather_enabled:
+            self._refresh_weather()
+        self.update()
+
+    def set_weather_city(self, city: str):
+        city_s = str(city or "").strip()
+        self.weather_city = city_s
+        cfg = load_config()
+        cfg["weather_city"] = city_s
+        save_config(cfg)
+        if self.weather_enabled:
+            self._refresh_weather()
         self.update()
 
     def set_ascii_bg(self, mode: str):
@@ -2349,9 +2631,13 @@ class LiquidIsland(QWidget):
 
         if same_track and playing and prev.get("status") == "Playing" and dur > 0 and not self.is_scrubbing:
             est_pos = min(float(dur), float(prev.get("position") or 0.0) + (now_m - self._last_poll_time))
-            if abs(incoming_pos - est_pos) < 2.8:
+            diff = incoming_pos - est_pos
+            if abs(diff) < 0.12:
                 data = dict(data)
                 data["position"] = est_pos
+            elif abs(diff) < 1.2:
+                data = dict(data)
+                data["position"] = clamp(est_pos + diff * 0.35, 0.0, float(dur))
 
         self.media = data
         self._last_poll_time = now_m
@@ -2380,12 +2666,13 @@ class LiquidIsland(QWidget):
             self._lyric_line_t = 1.0
             self._lyric_type_t = 1.0
             self._wake_fast()
-            if self.lyrics_enabled and (data.get("title") or "").strip():
+            if (self.lyrics_enabled or self.music_lyrics_view) and (data.get("title") or "").strip():
                 self.lyrics_fetcher.fetch(
                     sp_key,
                     (data.get("title") or "").strip(),
                     (data.get("artist") or "").strip(),
                     int(data.get("duration") or 0),
+                    (data.get("album") or "").strip(),
                 )
 
         self.audio_worker.set_active(playing and self.isVisible())
@@ -2525,12 +2812,32 @@ class LiquidIsland(QWidget):
             self.timer_last_tick = now_m
             self.timer_remaining = max(0.0, self.timer_remaining - elapsed)
             if self.timer_remaining <= 0.0:
-                self.timer_running = False
-                self.timer_finished_flash = now_m + 3.0
-                try:
-                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                except Exception:
-                    pass
+                self.timer_finished_flash = now_m + 3.5
+                if self.timer_focus_mode:
+                    if self.timer_focus_phase == "work":
+                        self.timer_focus_phase = "break"
+                        self.timer_total = 5 * 60
+                        self.timer_remaining = 5 * 60.0
+                        self.timer_running = True
+                        self.timer_alert_text = self._tr("focus_done")
+                        self.timer_alert_until = now_m + 8.0
+                        play_island_chime(soft=False)
+                    else:
+                        self.timer_focus_phase = "work"
+                        self.timer_total = 25 * 60
+                        self.timer_remaining = 25 * 60.0
+                        self.timer_running = False
+                        self.timer_alert_text = self._tr("break_done")
+                        self.timer_alert_until = now_m + 8.0
+                        play_island_chime(soft=True)
+                else:
+                    self.timer_running = False
+                    self.timer_alert_text = self._tr("timer_done")
+                    self.timer_alert_until = now_m + 8.0
+                    play_island_chime(soft=False)
+                if self.unpinned_hidden:
+                    self._reveal_from_edge(expand=False)
+                self._wake_fast()
         else:
             self.timer_last_tick = now_m
 
@@ -2575,9 +2882,11 @@ class LiquidIsland(QWidget):
         playing = self.media.get("status") == "Playing"
         lyrics_anim = False
         has_media = bool(self.media.get("hasSession"))
-        lyrics_ready = self.lyrics_enabled and has_media and bool(self._lyric_lines) and not self.timer_running
-        if lyrics_ready:
-            pos_s = self._current_track_pos(now_m) + 0.22
+        alert_active = now_m < self.timer_alert_until
+        lyrics_ready = self.lyrics_enabled and has_media and bool(self._lyric_lines) and not self.timer_running and not alert_active
+        lyrics_track_active = (lyrics_ready or (self.expanded and self.mode == "music" and self.music_lyrics_view and has_media and bool(self._lyric_lines)))
+        if lyrics_track_active:
+            pos_s = self._current_track_pos(now_m) + self.lyrics_offset
             new_idx = -1
             for idx, (ts, txt) in enumerate(self._lyric_lines):
                 if ts <= pos_s:
@@ -2593,14 +2902,24 @@ class LiquidIsland(QWidget):
                     l_fm = QFontMetrics(self._font(8.3, QFont.Weight.DemiBold))
                     self._lyric_wrapped = self._wrap_lyric(nxt_txt, l_fm, 344.0)
                     self._lyric_line_t = 0.0
-                    self._lyric_type_t = 0.0
-                    self._lyric_line_start_pos = pos_s
+                    line_ts = self._lyric_lines[new_idx][0] if new_idx >= 0 else pos_s
+                    self._lyric_line_start_pos = line_ts
+                    nat_dur = clamp(len(nxt_txt) * 0.068 + 0.55, 0.9, 5.2)
                     if new_idx >= 0 and new_idx + 1 < len(self._lyric_lines):
-                        gap = max(0.65, self._lyric_lines[new_idx + 1][0] - self._lyric_lines[new_idx][0])
-                        self._lyric_type_dur = clamp(gap * 0.90, 0.8, 7.5)
+                        gap = max(0.55, self._lyric_lines[new_idx + 1][0] - line_ts)
+                        self._lyric_type_dur = clamp(min(gap * 0.88, nat_dur * 1.35), 0.75, 6.2)
                     else:
-                        self._lyric_type_dur = clamp(len(nxt_txt) * 0.085, 1.2, 5.2)
+                        self._lyric_type_dur = nat_dur
+                    self._lyric_type_t = clamp((pos_s - line_ts) / max(0.5, self._lyric_type_dur), 0.0, 1.0)
                     lyrics_anim = True
+
+        scroll_target = float(max(0, self._lyric_cur_idx))
+        if abs(scroll_target - self._lyric_scroll_y) > 0.005:
+            self._lyric_scroll_y += (scroll_target - self._lyric_scroll_y) * (1.0 - math.exp(-10.0 * dt))
+            if self.expanded and self.mode == "music" and self.music_lyrics_view:
+                lyrics_anim = True
+        else:
+            self._lyric_scroll_y = scroll_target
 
         intro_done = (now_m - self._lyric_track_started_at) >= 1.8
         dock_target = 1.0 if (lyrics_ready and intro_done) else 0.0
@@ -2620,19 +2939,23 @@ class LiquidIsland(QWidget):
                 b = self.audio_worker.bands
                 vocal = clamp(0.25 * b[1] + 0.55 * b[2] + 0.20 * b[3], 0.0, 1.0)
                 self._lyric_vocal_s += (vocal - self._lyric_vocal_s) * (1.0 - math.exp(-10.0 * dt))
-                mult = 0.68 + 0.48 * (self._lyric_vocal_s ** 0.85)
+                mult = 0.90 + 0.20 * (self._lyric_vocal_s ** 0.85)
             else:
-                mult = 0.95
+                mult = 1.0
             dur_s = max(0.5, self._lyric_type_dur)
-            time_frac = clamp((self._current_track_pos(now_m) + 0.22 - self._lyric_line_start_pos) / dur_s, 0.0, 1.0)
-            lag = max(0.0, time_frac - self._lyric_type_t)
-            speed = (1.0 / dur_s) * mult + lag * 1.15
-            self._lyric_type_t = min(1.0, self._lyric_type_t + dt * speed)
+            time_frac = clamp((self._current_track_pos(now_m) + self.lyrics_offset - self._lyric_line_start_pos) / dur_s, 0.0, 1.0)
+            err = time_frac - self._lyric_type_t
+            speed = (1.0 / dur_s) * mult + err * 3.5
+            self._lyric_type_t = clamp(self._lyric_type_t + dt * max(0.0, speed), 0.0, 1.0)
             typing_active = True
 
         two_lines = len(self._lyric_wrapped) >= 2
-        w_target = 424.0 if dock_target > 0.5 else (304.0 if (lyrics_ready and not intro_done) else self.COMPACT_W)
-        h_target = (59.0 if two_lines else 46.0) if dock_target > 0.5 else self.COMPACT_H
+        if alert_active:
+            w_target = 296.0
+            h_target = self.COMPACT_H
+        else:
+            w_target = 424.0 if dock_target > 0.5 else (304.0 if (lyrics_ready and not intro_done) else self.COMPACT_W)
+            h_target = (59.0 if two_lines else 46.0) if dock_target > 0.5 else self.COMPACT_H
         self._lyric_pill_w += (w_target - self._lyric_pill_w) * (1.0 - math.exp(-11.0 * dt))
         self._lyric_pill_h += (h_target - self._lyric_pill_h) * (1.0 - math.exp(-11.0 * dt))
         if abs(w_target - self._lyric_pill_w) < 0.3:
@@ -2644,7 +2967,7 @@ class LiquidIsland(QWidget):
         else:
             lyrics_anim = True
 
-        needs_anim = spring_active or hide_anim or hover_anim or vol_anim or tab_anim or lyrics_anim or self.is_scrubbing or self.is_drag_over
+        needs_anim = spring_active or hide_anim or hover_anim or vol_anim or tab_anim or lyrics_anim or alert_active or self.is_scrubbing or self.is_drag_over
         ascii_active = self.ascii_bg != "off" and self.isVisible()
         if needs_anim:
             desired_ms = 16
@@ -2890,9 +3213,11 @@ class LiquidIsland(QWidget):
                 if self.mode == "music":
                     if self.bar_hit_rect.contains(pos) and int(self.media.get("duration") or 0) > 0:
                         self.bar_hover = True
+                    elif self.btn_music_lyrics_rect.contains(pos):
+                        self.hovered_btn = "music_lyrics"
                     elif self.btn_like_rect.contains(pos):
                         self.hovered_btn = "like"
-                    elif self.btn_shuffle_rect.contains(pos):
+                    elif not self.music_lyrics_view and self.btn_shuffle_rect.contains(pos):
                         self.hovered_btn = "shuffle"
                     elif self.btn_prev_rect.contains(pos):
                         self.hovered_btn = "prev"
@@ -2900,7 +3225,7 @@ class LiquidIsland(QWidget):
                         self.hovered_btn = "play"
                     elif self.btn_next_rect.contains(pos):
                         self.hovered_btn = "next"
-                    elif self.btn_repeat_rect.contains(pos):
+                    elif not self.music_lyrics_view and self.btn_repeat_rect.contains(pos):
                         self.hovered_btn = "repeat"
                 elif self.mode == "shelf":
                     if self.btn_shelf_clear.contains(pos) and self.shelf_items:
@@ -2936,6 +3261,10 @@ class LiquidIsland(QWidget):
         if self.hovered_btn != prev_hov or self.bar_hover != prev_bar:
             self.update()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        disable_win11_dwm_border(int(self.winId()))
+
     def enterEvent(self, event):
         self._remember_fg_window()
         super().enterEvent(event)
@@ -2965,6 +3294,11 @@ class LiquidIsland(QWidget):
             return
 
         if not self.expanded:
+            if time.monotonic() < self.timer_alert_until:
+                self.timer_alert_until = 0.0
+                self._wake_fast()
+                self.update()
+                return
             fg = ctypes.windll.user32.GetForegroundWindow()
             if fg and fg != int(self.winId()):
                 self._prev_fg_hwnd = fg
@@ -3005,6 +3339,28 @@ class LiquidIsland(QWidget):
                 self.is_scrubbing = True
                 self.scrub_ratio = clamp((pos.x() - self.bar_hit_rect.left()) / self.bar_hit_rect.width(), 0.0, 1.0)
                 return
+            if self.btn_music_lyrics_rect.contains(pos):
+                self.music_lyrics_view = not self.music_lyrics_view
+                if self.music_lyrics_view and self.media.get("hasSession") and not self._lyric_lines:
+                    title = (self.media.get("title") or "").strip()
+                    artist = (self.media.get("artist") or "").strip()
+                    album = (self.media.get("album") or "").strip()
+                    if title:
+                        key = f"{title}|{artist}"
+                        self._lyric_track_key = key
+                        self.lyrics_fetcher.fetch(key, title, artist, dur, album)
+                self._wake_fast()
+                self.update()
+                return
+            if self.music_lyrics_view:
+                for lrect, lts in self._exp_lyric_rects:
+                    if lrect.contains(pos) and dur > 0:
+                        self.media["position"] = lts
+                        self._last_poll_time = time.monotonic()
+                        self.worker.send_command("seek", lts)
+                        self._wake_fast()
+                        self.update()
+                        return
             if self.btn_like_rect.contains(pos):
                 if self.spotify.is_connected():
                     self.media_liked = not self.media_liked
@@ -3013,7 +3369,7 @@ class LiquidIsland(QWidget):
                 else:
                     self.open_settings()
                 return
-            if self.btn_shuffle_rect.contains(pos):
+            if not self.music_lyrics_view and self.btn_shuffle_rect.contains(pos):
                 nxt = not bool(self.media.get("shuffle"))
                 self.media["shuffle"] = nxt
                 self.worker.send_command("shuffle", nxt)
@@ -3021,7 +3377,7 @@ class LiquidIsland(QWidget):
                     self.spotify.set_shuffle_async(nxt)
                 self.update()
                 return
-            if self.btn_repeat_rect.contains(pos):
+            if not self.music_lyrics_view and self.btn_repeat_rect.contains(pos):
                 cur_r = self.media.get("repeat", "off")
                 nxt_r = "list" if cur_r == "off" else ("track" if cur_r == "list" else "off")
                 self.media["repeat"] = nxt_r
@@ -3080,9 +3436,18 @@ class LiquidIsland(QWidget):
                 return
             for mins, r in self.timer_preset_rects.items():
                 if r.contains(pos):
-                    self.timer_total = mins * 60
-                    self.timer_remaining = float(mins * 60)
-                    self.timer_running = False
+                    if mins == "focus":
+                        self.timer_focus_mode = True
+                        self.timer_focus_phase = "work"
+                        self.timer_total = 25 * 60
+                        self.timer_remaining = 25 * 60.0
+                        self.timer_running = False
+                    else:
+                        self.timer_focus_mode = False
+                        self.timer_total = mins * 60
+                        self.timer_remaining = float(mins * 60)
+                        self.timer_running = False
+                    self.update()
                     return
             if self.btn_timer_toggle.contains(pos):
                 if self.timer_remaining <= 0:
@@ -3091,6 +3456,9 @@ class LiquidIsland(QWidget):
                 self.timer_last_tick = time.monotonic()
             elif self.btn_timer_reset.contains(pos):
                 self.timer_running = False
+                if self.timer_focus_mode:
+                    self.timer_focus_phase = "work"
+                    self.timer_total = 25 * 60
                 self.timer_remaining = float(self.timer_total)
 
     def mouseReleaseEvent(self, event):
@@ -3564,9 +3932,98 @@ class LiquidIsland(QWidget):
         p.drawText(QRectF(pr.right() - 40, pr.top(), 30, ph), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, f"{self.vol_level}%")
         p.restore()
 
+    def _draw_weather_icon(self, p: QPainter, cx: float, cy: float, code: int, is_day: bool):
+        p.save()
+        accent_c = QColor(self._th().get("accent", "#60A5FA"))
+        fg_c = self._c("text", 225)
+        if code == 0:
+            if is_day:
+                sun_c = QColor("#F59E0B") if not self._th().get("dark") else QColor("#FBBF24")
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(sun_c)
+                p.drawEllipse(QPointF(cx, cy), 3.4, 3.4)
+                p.setPen(QPen(sun_c, 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                for k in range(8):
+                    ang = k * math.pi * 0.25
+                    p.drawLine(QPointF(cx + math.cos(ang) * 5.0, cy + math.sin(ang) * 5.0), QPointF(cx + math.cos(ang) * 6.5, cy + math.sin(ang) * 6.5))
+            else:
+                moon = QPainterPath()
+                moon.addEllipse(QPointF(cx, cy), 5.0, 5.0)
+                cut = QPainterPath()
+                cut.addEllipse(QPointF(cx + 2.4, cy - 1.6), 4.2, 4.2)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(accent_c)
+                p.drawPath(moon.subtracted(cut))
+        else:
+            if code in (1, 2) and is_day:
+                sun_c = QColor("#F59E0B") if not self._th().get("dark") else QColor("#FBBF24")
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(sun_c)
+                p.drawEllipse(QPointF(cx - 2.6, cy - 2.6), 2.8, 2.8)
+            cloud = QPainterPath()
+            cloud.addRoundedRect(QRectF(cx - 5.8, cy - 1.2, 11.6, 5.2), 2.6, 2.6)
+            cloud.addEllipse(QPointF(cx - 1.8, cy - 1.4), 3.3, 3.1)
+            cloud.addEllipse(QPointF(cx + 2.0, cy - 0.6), 2.6, 2.5)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg_c)
+            p.drawPath(cloud)
+            if code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82):
+                p.setPen(QPen(accent_c, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                for dx in (-3.0, 0.2, 3.4):
+                    p.drawLine(QPointF(cx + dx, cy + 4.9), QPointF(cx + dx - 1.0, cy + 7.2))
+            elif code in (71, 73, 75, 77, 85, 86):
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(fg_c)
+                for dx in (-3.0, 0.0, 3.0):
+                    p.drawEllipse(QPointF(cx + dx, cy + 6.2), 1.15, 1.15)
+            elif code in (95, 96, 99):
+                bolt = QPainterPath()
+                bolt.moveTo(cx + 0.6, cy + 3.2)
+                bolt.lineTo(cx - 1.8, cy + 5.8)
+                bolt.lineTo(cx + 0.4, cy + 5.8)
+                bolt.lineTo(cx - 0.8, cy + 8.2)
+                p.setPen(QPen(QColor("#FBBF24"), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(bolt)
+            elif code in (45, 48):
+                p.setPen(QPen(self._c("muted", 210), 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(cx - 4.5, cy + 5.6), QPointF(cx + 4.5, cy + 5.6))
+        p.restore()
+
     def _paint_compact(self, p: QPainter, rect: QRectF, now: float):
+        if now < self.timer_alert_until and self.timer_alert_text:
+            pulse = 0.5 + 0.5 * math.sin(now * 6.5)
+            accent_c = QColor(self._th().get("accent", "#60A5FA"))
+            glow_pen = QColor(accent_c.red(), accent_c.green(), accent_c.blue(), int(110 + 110 * pulse))
+            p.save()
+            p.setPen(QPen(glow_pen, 1.6))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(rect.adjusted(1.0, 1.0, -1.0, -1.0), rect.height() * 0.5, rect.height() * 0.5)
+            bx = rect.left() + 19.0
+            by = rect.center().y()
+            bell = QPainterPath()
+            bell.moveTo(bx - 4.8, by + 3.0)
+            bell.lineTo(bx + 4.8, by + 3.0)
+            bell.quadTo(bx + 3.6, by + 1.2, bx + 3.4, by - 1.5)
+            bell.quadTo(bx + 3.2, by - 5.2, bx, by - 5.2)
+            bell.quadTo(bx - 3.2, by - 5.2, bx - 3.4, by - 1.5)
+            bell.quadTo(bx - 3.6, by + 1.2, bx - 4.8, by + 3.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(accent_c)
+            p.drawPath(bell)
+            p.drawEllipse(QPointF(bx, by + 4.8), 1.4, 1.4)
+            f_al = self._font(8.3, QFont.Weight.DemiBold)
+            p.setFont(f_al)
+            p.setPen(self._c("text", 250))
+            tr = QRectF(rect.left() + 34.0, rect.top(), rect.width() - 48.0, rect.height())
+            el = QFontMetrics(f_al).elidedText(self.timer_alert_text, Qt.TextElideMode.ElideRight, int(tr.width()))
+            p.drawText(tr, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, el)
+            p.restore()
+            return
+
         has_media = bool(self.media.get("hasSession"))
         playing = self.media.get("status") == "Playing"
+        idle_weather = (not has_media or not self.media.get("title")) and not self.timer_running and self.weather_enabled and isinstance(self.weather_data, dict)
 
         cov_size = 24.0
         cov_rect = QRectF(rect.left() + 8, rect.center().y() - cov_size * 0.5, cov_size, cov_size)
@@ -3585,6 +4042,20 @@ class LiquidIsland(QWidget):
             p.setPen(self._c("text", 240))
             p.drawText(tr, Qt.AlignmentFlag.AlignCenter, t_str)
             right_edge = tr.left() - 6
+        elif idle_weather:
+            temp = int(self.weather_data.get("temp", 0))
+            wcode = int(self.weather_data.get("code", 0))
+            is_day = bool(self.weather_data.get("is_day", True))
+            t_txt = f"{temp:+d}°" if temp > 0 else f"{temp}°"
+            f_w = self._font(8.2, QFont.Weight.DemiBold)
+            p.setFont(f_w)
+            tw = QFontMetrics(f_w).horizontalAdvance(t_txt)
+            tx = rect.right() - tw - 12.0
+            p.setPen(self._c("text", 235))
+            p.drawText(QRectF(tx, rect.top(), tw + 2.0, rect.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, t_txt)
+            icx = tx - 11.5
+            self._draw_weather_icon(p, icx, rect.center().y(), wcode, is_day)
+            right_edge = icx - 10.0
         else:
             self._draw_equalizer(p, right_edge, rect.center().y(), playing, now)
 
@@ -3902,9 +4373,132 @@ class LiquidIsland(QWidget):
             p.setPen(QColor(th_d["menu_fg"]))
             p.drawText(tip_r, Qt.AlignmentFlag.AlignCenter, tip_text)
 
+    def _draw_music_lyrics_btn(self, p: QPainter, rect: QRectF, accent_c: QColor):
+        hov = self.hovered_btn == "music_lyrics"
+        active = self.music_lyrics_view
+        p.setPen(QPen(self._c("border"), 0.8))
+        p.setBrush(self._c("surface_act") if active else (self._c("surface_hov") if hov else self._c("surface")))
+        p.drawEllipse(rect)
+        cx, cy = rect.center().x(), rect.center().y()
+        col = accent_c if active else self._c("text", 210 if self._lyric_lines else 135)
+        p.setPen(QPen(col, 1.75, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx - 5.4, cy - 4.0), QPointF(cx + 5.4, cy - 4.0))
+        p.drawLine(QPointF(cx - 5.4, cy), QPointF(cx + 3.6, cy))
+        p.drawLine(QPointF(cx - 5.4, cy + 4.0), QPointF(cx + 1.8, cy + 4.0))
+
+    def _draw_music_like_btn(self, p: QPainter, rect: QRectF, accent_c: QColor):
+        hov_lk = self.hovered_btn == "like"
+        p.setPen(QPen(self._c("border"), 0.8))
+        p.setBrush(self._c("surface_hov") if hov_lk else self._c("surface"))
+        p.drawEllipse(rect)
+        lcx, lcy = rect.center().x(), rect.center().y()
+        hp = QPainterPath()
+        hp.moveTo(lcx, lcy + 5.6)
+        hp.cubicTo(lcx - 1.3, lcy + 4.3, lcx - 6.8, lcy + 1.1, lcx - 6.8, lcy - 2.0)
+        hp.cubicTo(lcx - 6.8, lcy - 4.9, lcx - 4.4, lcy - 6.1, lcx - 2.2, lcy - 5.4)
+        hp.cubicTo(lcx - 0.9, lcy - 5.0, lcx - 0.2, lcy - 3.8, lcx, lcy - 3.0)
+        hp.cubicTo(lcx + 0.2, lcy - 3.8, lcx + 0.9, lcy - 5.0, lcx + 2.2, lcy - 5.4)
+        hp.cubicTo(lcx + 4.4, lcy - 6.1, lcx + 6.8, lcy - 4.9, lcx + 6.8, lcy - 2.0)
+        hp.cubicTo(lcx + 6.8, lcy + 1.1, lcx + 1.3, lcy + 4.3, lcx, lcy + 5.6)
+        if self.media_liked:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#F43F5E") if self.theme_key == "oled" else accent_c)
+        else:
+            p.setPen(QPen(self._c("text", 210), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(hp)
+
     def _paint_mode_music(self, p: QPainter, area: QRectF, now: float):
         has_media = bool(self.media.get("hasSession"))
         playing = self.media.get("status") == "Playing"
+        accent_c = QColor(self._th().get("accent", "#D85A8A"))
+        self._exp_lyric_rects = []
+
+        if self.music_lyrics_view:
+            cov_rect = QRectF(area.left(), area.top() + 2, 28.0, 28.0)
+            self._draw_cover(p, cov_rect, 8.0)
+            self.btn_like_rect = QRectF(area.right() - 28.0, area.top() + 2.0, 28.0, 28.0)
+            self.btn_music_lyrics_rect = QRectF(area.right() - 62.0, area.top() + 2.0, 28.0, 28.0)
+            tx = cov_rect.right() + 10.0
+            tw = self.btn_music_lyrics_rect.left() - tx - 8.0
+            tf = self._font(8.8, QFont.Weight.DemiBold)
+            p.setFont(tf)
+            p.setPen(self._c("text"))
+            ttl = self.media.get("title") if has_media else "Нет трека"
+            p.drawText(QRectF(tx, area.top() + 1, tw, 16), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, QFontMetrics(tf).elidedText(ttl or "", Qt.TextElideMode.ElideRight, int(tw)))
+            af = self._font(7.0, QFont.Weight.Normal)
+            p.setFont(af)
+            p.setPen(self._c("muted"))
+            art = self.media.get("artist") if has_media else ""
+            p.drawText(QRectF(tx, area.top() + 16, tw, 14), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, QFontMetrics(af).elidedText(art or "", Qt.TextElideMode.ElideRight, int(tw)))
+            self._draw_music_lyrics_btn(p, self.btn_music_lyrics_rect, accent_c)
+            self._draw_music_like_btn(p, self.btn_like_rect, accent_c)
+
+            vp = QRectF(area.left(), area.top() + 34.0, area.width(), area.height() - 68.0)
+            p.save()
+            p.setClipRect(vp)
+            if self._lyric_lines:
+                row_h = 22.0
+                center_y = vp.top() + vp.height() * 0.42
+                cur_idx = self._lyric_cur_idx
+                base_i = int(math.floor(self._lyric_scroll_y))
+                for idx in range(max(0, base_i - 2), min(len(self._lyric_lines), base_i + 5)):
+                    ts, ltxt = self._lyric_lines[idx]
+                    if not ltxt:
+                        ltxt = "· · ·"
+                    dy = (idx - self._lyric_scroll_y) * row_h
+                    ry = center_y + dy - row_h * 0.5
+                    rr = QRectF(vp.left() + 4.0, ry, vp.width() - 8.0, row_h)
+                    if rr.bottom() < vp.top() - 4 or rr.top() > vp.bottom() + 4:
+                        continue
+                    dist = abs(idx - self._lyric_scroll_y)
+                    is_cur = idx == cur_idx
+                    alpha = int(clamp(250 - dist * 92, 42, 250))
+                    edge_fade = min(1.0, max(0.0, (rr.center().y() - vp.top()) / 16.0), max(0.0, (vp.bottom() - rr.center().y()) / 16.0))
+                    alpha = int(alpha * edge_fade)
+                    if alpha <= 4:
+                        continue
+                    lf = self._font(9.2 if is_cur else 7.9, QFont.Weight.DemiBold if is_cur else QFont.Weight.Medium)
+                    p.setFont(lf)
+                    p.setPen(self._c("text", alpha) if is_cur else self._c("muted", alpha))
+                    el = QFontMetrics(lf).elidedText(ltxt, Qt.TextElideMode.ElideRight, int(rr.width()))
+                    p.drawText(rr, Qt.AlignmentFlag.AlignCenter, el)
+                    if rr.top() >= vp.top() and rr.bottom() <= vp.bottom():
+                        self._exp_lyric_rects.append((rr, ts))
+            else:
+                nf = self._font(8.3, QFont.Weight.Medium)
+                p.setFont(nf)
+                p.setPen(self._c("muted", 190))
+                p.drawText(vp, Qt.AlignmentFlag.AlignCenter, self._tr("no_lyrics"))
+            p.restore()
+
+            dur = int(self.media.get("duration") or 0)
+            pos_f = float(self.media.get("position") or 0.0)
+            if playing and dur > 0 and not self.is_scrubbing:
+                pos_f = min(float(dur), pos_f + (time.monotonic() - self._last_poll_time))
+            progress = self.scrub_ratio if (self.is_scrubbing and dur > 0) else (clamp(pos_f / dur, 0.0, 1.0) if dur > 0 else 0.0)
+            bar_y = area.bottom() - 28.0
+            bar_h = 5.0 if (self.bar_hover or self.is_scrubbing) else 3.5
+            bar_rect = QRectF(area.left(), bar_y, area.width(), bar_h)
+            self.bar_hit_rect = QRectF(area.left(), bar_y - 6.0, area.width(), 16.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(self._c("bar_bg"))
+            p.drawRoundedRect(bar_rect, bar_h * 0.5, bar_h * 0.5)
+            if progress > 0.003:
+                p.setBrush(self._c("bar_fg"))
+                p.drawRoundedRect(QRectF(bar_rect.left(), bar_rect.top(), max(bar_h, bar_rect.width() * progress), bar_h), bar_h * 0.5, bar_h * 0.5)
+
+            ctrl_cy = area.bottom() - 10.0
+            cx = area.center().x()
+            self.btn_play_rect = QRectF(cx - 13, ctrl_cy - 13, 26, 26)
+            self.btn_prev_rect = QRectF(cx - 50, ctrl_cy - 11, 22, 22)
+            self.btn_next_rect = QRectF(cx + 28, ctrl_cy - 11, 22, 22)
+            self.btn_shuffle_rect = QRectF()
+            self.btn_repeat_rect = QRectF()
+            self._draw_glass_button(p, self.btn_prev_rect, "prev", False)
+            self._draw_glass_button(p, self.btn_play_rect, "pause" if playing else "play", True)
+            self._draw_glass_button(p, self.btn_next_rect, "next", False)
+            return
 
         cov_size = 62.0
         cov_rect = QRectF(area.left(), area.top() + 2, cov_size, cov_size)
@@ -3912,7 +4506,8 @@ class LiquidIsland(QWidget):
 
         text_x = cov_rect.right() + 14.0
         self.btn_like_rect = QRectF(area.right() - 30.0, area.top() + 3.0, 30.0, 30.0)
-        text_w = self.btn_like_rect.left() - text_x - 8.0
+        self.btn_music_lyrics_rect = QRectF(area.right() - 66.0, area.top() + 3.0, 30.0, 30.0)
+        text_w = self.btn_music_lyrics_rect.left() - text_x - 8.0
 
         title_font = self._font(10.5, QFont.Weight.DemiBold)
         p.setFont(title_font)
@@ -4055,26 +4650,8 @@ class LiquidIsland(QWidget):
             p.setFont(self._font(6.2, QFont.Weight.Bold))
             p.drawText(QRectF(rcx - 4.5, rcy - 4.5, 9, 9), Qt.AlignmentFlag.AlignCenter, "1")
 
-        hov_lk = self.hovered_btn == "like"
-        p.setPen(QPen(self._c("border"), 0.8))
-        p.setBrush(self._c("surface_hov") if hov_lk else self._c("surface"))
-        p.drawEllipse(self.btn_like_rect)
-        lcx, lcy = self.btn_like_rect.center().x(), self.btn_like_rect.center().y()
-        hp = QPainterPath()
-        hp.moveTo(lcx, lcy + 5.6)
-        hp.cubicTo(lcx - 1.3, lcy + 4.3, lcx - 6.8, lcy + 1.1, lcx - 6.8, lcy - 2.0)
-        hp.cubicTo(lcx - 6.8, lcy - 4.9, lcx - 4.4, lcy - 6.1, lcx - 2.2, lcy - 5.4)
-        hp.cubicTo(lcx - 0.9, lcy - 5.0, lcx - 0.2, lcy - 3.8, lcx, lcy - 3.0)
-        hp.cubicTo(lcx + 0.2, lcy - 3.8, lcx + 0.9, lcy - 5.0, lcx + 2.2, lcy - 5.4)
-        hp.cubicTo(lcx + 4.4, lcy - 6.1, lcx + 6.8, lcy - 4.9, lcx + 6.8, lcy - 2.0)
-        hp.cubicTo(lcx + 6.8, lcy + 1.1, lcx + 1.3, lcy + 4.3, lcx, lcy + 5.6)
-        if self.media_liked:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#F43F5E") if self.theme_key == "oled" else accent_c)
-        else:
-            p.setPen(QPen(self._c("text", 210), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(hp)
+        self._draw_music_lyrics_btn(p, self.btn_music_lyrics_rect, accent_c)
+        self._draw_music_like_btn(p, self.btn_like_rect, accent_c)
 
     def _paint_mode_shelf(self, p: QPainter, area: QRectF):
         self.shelf_card_rects = []
@@ -4306,6 +4883,18 @@ class LiquidIsland(QWidget):
         p.setPen(QColor(45, 210, 120, 245) if flashing else self._c("text"))
         p.drawText(self.timer_display_rect, Qt.AlignmentFlag.AlignCenter, t_str)
 
+        if self.timer_focus_mode:
+            bf = self._font(6.5, QFont.Weight.DemiBold)
+            p.setFont(bf)
+            blbl = self._tr("break_lbl") if self.timer_focus_phase == "break" else self._tr("focus_lbl")
+            bw = QFontMetrics(bf).horizontalAdvance(blbl) + 14.0
+            br = QRectF(area.right() - bw - 4.0, area.top() + 2.0, bw, 16.0)
+            p.setBrush(self._c("surface_act"))
+            p.setPen(QPen(self._c("border"), 0.8))
+            p.drawRoundedRect(br, 8.0, 8.0)
+            p.setPen(self._c("text", 230))
+            p.drawText(br, Qt.AlignmentFlag.AlignCenter, blbl)
+
         ratio = clamp(self.timer_remaining / max(1, self.timer_total), 0.0, 1.0)
         bar_rect = QRectF(area.left() + 20, area.top() + 54, area.width() - 40, 4.0)
         p.setPen(Qt.PenStyle.NoPen)
@@ -4315,24 +4904,30 @@ class LiquidIsland(QWidget):
             p.setBrush(self._c("bar_fg"))
             p.drawRoundedRect(QRectF(bar_rect.left(), bar_rect.top(), max(4.0, bar_rect.width() * ratio), 4.0), 2.0, 2.0)
 
-        presets = [5, 15, 25, 45]
-        pw, ph, gap = 64.0, 25.0, 8.0
+        presets = [
+            (5, f"5{self._tr('m_unit')}"),
+            (15, f"15{self._tr('m_unit')}"),
+            (25, f"25{self._tr('m_unit')}"),
+            (45, f"45{self._tr('m_unit')}"),
+            ("focus", "25/5"),
+        ]
+        pw, ph, gap = 58.0, 25.0, 7.0
         total_w = len(presets) * pw + (len(presets) - 1) * gap
         px = area.center().x() - total_w * 0.5
         py = area.top() + 70.0
         self.timer_preset_rects = {}
-        p.setFont(self._font(7.6, QFont.Weight.Medium))
+        p.setFont(self._font(7.4, QFont.Weight.Medium))
 
-        for mins in presets:
+        for key_p, lbl_p in presets:
             pr = QRectF(px, py, pw, ph)
-            self.timer_preset_rects[mins] = pr
-            selected = self.timer_total == mins * 60
-            hov = self.hovered_btn == f"preset:{mins}"
+            self.timer_preset_rects[key_p] = pr
+            selected = self.timer_focus_mode if key_p == "focus" else (not self.timer_focus_mode and self.timer_total == key_p * 60)
+            hov = self.hovered_btn == f"preset:{key_p}"
             p.setBrush(self._c("surface_act") if selected else (self._c("surface_hov") if hov else self._c("surface")))
             p.setPen(QPen(self._c("border"), 0.9))
             p.drawRoundedRect(pr, 12.5, 12.5)
             p.setPen(self._c("text") if selected else self._c("muted"))
-            p.drawText(pr, Qt.AlignmentFlag.AlignCenter, f"{mins}{self._tr('m_unit')}")
+            p.drawText(pr, Qt.AlignmentFlag.AlignCenter, lbl_p)
             px += pw + gap
 
         by = area.bottom() - 34.0
@@ -4495,6 +5090,10 @@ class IslandPopup(QWidget):
         h = self.HEADER_H + len(items) * self.ROW_H + 12
         self.setFixedSize(w, h)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        disable_win11_dwm_border(int(self.winId()))
+
     def popup_at(self, global_pos):
         screen = QApplication.primaryScreen()
         x, y = int(global_pos.x()) - 14, int(global_pos.y()) + 6
@@ -4637,6 +5236,7 @@ class HideHintToast(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.NoDropShadowWindowHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -4647,6 +5247,10 @@ class HideHintToast(QWidget):
         self._fade_out_timer.setInterval(10000)
         self._fade_out_timer.timeout.connect(self._fade_out)
         self._target_pos = QPoint(0, 14)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        disable_win11_dwm_border(int(self.winId()))
 
     def show_top_center(self):
         screen = QApplication.primaryScreen()

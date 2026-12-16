@@ -1,6 +1,6 @@
 [Setup]
 AppName=Island
-AppVersion=1.1.0
+AppVersion=1.2.0
 AppPublisher=MrNeoner
 DefaultDirName=D:\Island
 DefaultGroupName=Island
