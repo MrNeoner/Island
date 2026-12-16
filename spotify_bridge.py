@@ -16,7 +16,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from PyQt6.QtCore import Qt, QRectF, QPointF, QPoint, pyqtSignal, QObject, QTimer, QPropertyAnimation, QParallelAnimationGroup, QEasingCurve
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QBrush, QLinearGradient, QPainterPath, QGuiApplication, QCursor
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QBrush, QLinearGradient, QPainterPath, QGuiApplication, QCursor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QFrame,
     QLineEdit, QScrollArea, QApplication, QStackedWidget, QGraphicsOpacityEffect
@@ -605,13 +605,15 @@ def _disable_win11_dwm_border(hwnd: int):
     try:
         import ctypes as _ct
         from ctypes import wintypes as _wt
+        import sys as _sys
         dwm = _ct.windll.dwmapi
         nc_policy = _ct.c_int(1)
         dwm.DwmSetWindowAttribute(_wt.HWND(hwnd), 2, _ct.byref(nc_policy), _ct.sizeof(nc_policy))
-        corner = _ct.c_int(1)
-        dwm.DwmSetWindowAttribute(_wt.HWND(hwnd), 33, _ct.byref(corner), _ct.sizeof(corner))
-        border_none = _ct.c_uint(0xFFFFFFFE)
-        dwm.DwmSetWindowAttribute(_wt.HWND(hwnd), 34, _ct.byref(border_none), _ct.sizeof(border_none))
+        if _sys.getwindowsversion().build >= 22000:
+            corner = _ct.c_int(1)
+            dwm.DwmSetWindowAttribute(_wt.HWND(hwnd), 33, _ct.byref(corner), _ct.sizeof(corner))
+            border_none = _ct.c_uint(0xFFFFFFFE)
+            dwm.DwmSetWindowAttribute(_wt.HWND(hwnd), 34, _ct.byref(border_none), _ct.sizeof(border_none))
     except Exception:
         pass
 
@@ -985,7 +987,10 @@ class SettingsAsciiBanner(QFrame):
         self.island = island
         self.setObjectName("card")
         self.setMinimumHeight(250)
+        self.setMouseTracking(True)
         self._phase = 0.0
+        self._secret_rect = QRectF()
+        self._secret_hov = False
         self._mono = QFont(getattr(island, "_ascii_font", QFont("JetBrains Mono")))
         self._mono.setPointSizeF(8.0)
         self._mono.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
@@ -1073,17 +1078,24 @@ class SettingsAsciiBanner(QFrame):
             layer_fonts.append(lf)
 
         span_x = w + 260.0
+        self._secret_rect = QRectF()
         for txt, fx, fy, spd, ph, use_acc, depth in self._items:
             x = ((fx * span_x + self._phase * spd) % span_x) - 130.0
             y = fy * (h - 22.0) + 13.0 + math.sin(self._phase * (0.9 + depth * 0.18) + ph) * (4.0 + depth * 1.4)
             edge_fade = min(1.0, max(0.0, (x + 100.0) / 100.0), max(0.0, (w + 70.0 - x) / 105.0))
             tw = 0.58 + 0.42 * math.sin(self._phase * 0.85 + ph)
             depth_scale = (0.72, 1.0, 1.18)[depth]
+            is_secret = (txt == "星屑 · stardust")
             base_a = ((98 if use_acc else 74) if is_dark else (106 if use_acc else 78)) * depth_scale
-            a = min(220, int(base_a * edge_fade * tw))
+            a = min(240, int((230 if (is_secret and self._secret_hov) else base_a) * edge_fade * (1.0 if (is_secret and self._secret_hov) else tw)))
             if a <= 3:
                 continue
             p.setFont(layer_fonts[depth])
+            if is_secret:
+                fm_s = QFontMetrics(layer_fonts[depth])
+                sw = float(fm_s.horizontalAdvance(txt))
+                sh = float(fm_s.height())
+                self._secret_rect = QRectF(x - 4.0, y - sh + 2.0, sw + 8.0, sh + 6.0)
             c = QColor(acc) if use_acc else QColor(muted)
             c.setAlpha(a)
             p.setPen(c)
@@ -1102,6 +1114,27 @@ class SettingsAsciiBanner(QFrame):
         p.setPen(QColor(fg.red(), fg.green(), fg.blue(), 235))
         p.drawText(QRectF(6.0, 0.0, w, h), Qt.AlignmentFlag.AlignCenter, "ISLAND")
         p.end()
+
+    def mouseMoveEvent(self, e):
+        hov = not self._secret_rect.isNull() and self._secret_rect.contains(e.position())
+        if hov != self._secret_hov:
+            self._secret_hov = hov
+            self.setCursor(Qt.CursorShape.PointingHandCursor if hov else Qt.CursorShape.ArrowCursor)
+            self.update()
+        super().mouseMoveEvent(e)
+
+    def leaveEvent(self, e):
+        if self._secret_hov:
+            self._secret_hov = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.update()
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and not self._secret_rect.isNull() and self._secret_rect.contains(e.position()):
+            self.island.open_welcome_guide()
+            return
+        super().mousePressEvent(e)
 
 
 class LyricsPreviewWidget(QFrame):
@@ -1608,6 +1641,27 @@ class IslandSettingsWindow(QWidget):
         self.lbl_lyr_off_hint.setObjectName("mutedLbl")
         self.lbl_lyr_off_hint.setWordWrap(True)
         c_lo.addWidget(self.lbl_lyr_off_hint)
+
+        c_lsub = make_card(l_lyr)
+        self.lbl_lyr_sub = QLabel()
+        self.lbl_lyr_sub.setObjectName("secLbl")
+        c_lsub.addWidget(self.lbl_lyr_sub)
+        sub_row = QHBoxLayout()
+        sub_row.setSpacing(8)
+        self.lyrics_sub_btns = {}
+        for mk in ("off", "ru", "romaji"):
+            b = QPushButton()
+            b.setFixedHeight(34)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda checked=False, m=mk: self._pick_lyrics_sub(m))
+            self.lyrics_sub_btns[mk] = b
+            sub_row.addWidget(b, 1)
+        c_lsub.addLayout(sub_row)
+        self.lbl_lyr_sub_hint = QLabel()
+        self.lbl_lyr_sub_hint.setObjectName("mutedLbl")
+        self.lbl_lyr_sub_hint.setWordWrap(True)
+        c_lsub.addWidget(self.lbl_lyr_sub_hint)
         l_lyr.addStretch()
 
         p_int, l_int = make_page()
@@ -1740,6 +1794,19 @@ class IslandSettingsWindow(QWidget):
         self.btn_pin_opt.clicked.connect(self._toggle_pin)
         srow.addWidget(self.btn_pin_opt, 1)
         c_sys.addLayout(srow)
+        self.btn_priv_opt = QPushButton()
+        self.btn_priv_opt.setFixedHeight(36)
+        self.btn_priv_opt.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_priv_opt.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_priv_opt.clicked.connect(self._toggle_privacy)
+        c_sys.addWidget(self.btn_priv_opt)
+        self.btn_guide_open = QPushButton()
+        self.btn_guide_open.setObjectName("ghostBtn")
+        self.btn_guide_open.setFixedHeight(34)
+        self.btn_guide_open.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_guide_open.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_guide_open.clicked.connect(self.island.open_welcome_guide)
+        c_sys.addWidget(self.btn_guide_open)
 
         c_wx = make_card(l_gen)
         self.lbl_wx = QLabel()
@@ -1792,6 +1859,14 @@ class IslandSettingsWindow(QWidget):
         self.btn_upd_open.clicked.connect(self._open_release_page)
         urow.addWidget(self.btn_upd_open)
         c_upd.addLayout(urow)
+        self.btn_upd_install = QPushButton()
+        self.btn_upd_install.setObjectName("accentBtn")
+        self.btn_upd_install.setFixedHeight(36)
+        self.btn_upd_install.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_upd_install.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_upd_install.clicked.connect(self._install_update)
+        self.btn_upd_install.setVisible(False)
+        c_upd.addWidget(self.btn_upd_install)
         self.btn_auto_upd = QPushButton()
         self.btn_auto_upd.setFixedHeight(34)
         self.btn_auto_upd.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1799,6 +1874,7 @@ class IslandSettingsWindow(QWidget):
         self.btn_auto_upd.clicked.connect(self._toggle_auto_upd)
         c_upd.addWidget(self.btn_auto_upd)
         self._release_url = "https://github.com/MrNeoner/Island/releases"
+        self._asset_url = "https://github.com/MrNeoner/Island/releases/latest/download/Island_Setup.exe"
         l_gen.addStretch()
 
         self._page_order = ("home", "appearance", "lyrics", "integrations", "general")
@@ -1874,17 +1950,47 @@ class IslandSettingsWindow(QWidget):
     def _open_release_page(self):
         webbrowser.open(self._release_url)
 
+    def _install_update(self):
+        ru = self.island.lang == "ru"
+        self.btn_upd_install.setEnabled(False)
+        self.btn_upd_check.setEnabled(False)
+        self.lbl_upd_status.setText("Скачиваю обновление..." if ru else "Downloading update...")
+        self.island.install_update_now(self._asset_url)
+
+    def on_update_progress(self, pct: int):
+        ru = self.island.lang == "ru"
+        self.btn_upd_install.setText(f"Загрузка {pct}%..." if ru else f"Downloading {pct}%...")
+        self.lbl_upd_status.setText(f"Скачиваю установщик: {pct}%" if ru else f"Downloading installer: {pct}%")
+
+    def on_update_finished(self, ok: bool, err: str):
+        ru = self.island.lang == "ru"
+        if ok:
+            self.btn_upd_install.setText("Устанавливаю..." if ru else "Installing...")
+            self.lbl_upd_status.setText("Устанавливаю обновление, Island сейчас перезапустится..." if ru else "Installing update, Island will restart...")
+        else:
+            self.btn_upd_install.setEnabled(True)
+            self.btn_upd_check.setEnabled(True)
+            self.btn_upd_install.setText("Установить обновление" if ru else "Install update")
+            self.lbl_upd_status.setText("Ошибка загрузки — попробуй ещё раз" if ru else "Download failed — please try again")
+
     def on_update_result(self, info: dict):
         ru = self.island.lang == "ru"
         if info.get("url"):
             self._release_url = info["url"]
+        if info.get("asset_url"):
+            self._asset_url = info["asset_url"]
         if not info.get("ok"):
+            self.btn_upd_install.setVisible(False)
             self.lbl_upd_status.setText("Не удалось проверить обновления" if ru else "Could not check for updates")
         elif info.get("has_update"):
             lat = info.get("latest", "")
+            self.btn_upd_install.setVisible(True)
+            self.btn_upd_install.setEnabled(True)
+            self.btn_upd_install.setText(f"Установить {lat}" if ru else f"Install {lat}")
             self.lbl_upd_status.setText(f"Доступно обновление: {lat}" if ru else f"Update available: {lat}")
         else:
-            ver = getattr(self.island.updater, "current_version", "1.2.0")
+            self.btn_upd_install.setVisible(False)
+            ver = getattr(self.island.updater, "current_version", "1.3.0")
             self.lbl_upd_status.setText(f"Установлена актуальная версия (v{ver})" if ru else f"You are up to date (v{ver})")
 
     def _toggle_pin(self):
@@ -1935,6 +2041,14 @@ class IslandSettingsWindow(QWidget):
 
     def _set_lyrics_offset(self, val: float):
         self.island.set_lyrics_offset(val)
+        self.refresh_ui()
+
+    def _pick_lyrics_sub(self, mode: str):
+        self.island.set_lyrics_sub_mode(mode)
+        self.refresh_ui()
+
+    def _toggle_privacy(self):
+        self.island.set_privacy_indicator(not getattr(self.island, "privacy_indicator_enabled", True))
         self.refresh_ui()
 
     def _toggle_discord(self):
@@ -2091,19 +2205,32 @@ class IslandSettingsWindow(QWidget):
             if ru else
             "If lyrics are early, decrease (-); if late, increase (+). Click center to reset."
         )
+        sub_m = getattr(self.island, "lyrics_sub_mode", "off")
+        self.lbl_lyr_sub.setText("ПЕРЕВОД / РОМАДЗИ ПОД СТРОКОЙ" if ru else "TRANSLATION / ROMAJI SUBTITLE")
+        self.lyrics_sub_btns["off"].setText("Выкл" if ru else "Off")
+        self.lyrics_sub_btns["ru"].setText("Перевод (RU)" if ru else "Translate (RU)")
+        self.lyrics_sub_btns["romaji"].setText("Ромадзи (JP)" if ru else "Romaji (JP)")
+        self.lbl_lyr_sub_hint.setText(
+            "Показывает мелкую строку перевода или японской транскрипции прямо под текущей строкой."
+            if ru else
+            "Shows a subtle translated or romaji line directly beneath the active lyrics line."
+        )
 
         self.lbl_lg.setText("ЯЗЫК ИНТЕРФЕЙСА" if ru else "LANGUAGE")
         self.lbl_sys.setText("СИСТЕМА И ПОВЕДЕНИЕ" if ru else "SYSTEM & BEHAVIOR")
         self.btn_autostart.setText(("Автозапуск: Вкл" if auto_on else "Автозапуск: Выкл") if ru else ("Autostart: On" if auto_on else "Autostart: Off"))
         pin_on = bool(getattr(self.island, "pinned", True))
         self.btn_pin_opt.setText(("Закреплён: Вкл" if pin_on else "Закреплён: Выкл") if ru else ("Pinned: On" if pin_on else "Pinned: Off"))
+        priv_on = bool(getattr(self.island, "privacy_indicator_enabled", True))
+        self.btn_priv_opt.setText(("Индикатор микрофона / камеры: Вкл" if priv_on else "Индикатор микрофона / камеры: Выкл") if ru else ("Mic / Camera indicator: On" if priv_on else "Mic / Camera indicator: Off"))
+        self.btn_guide_open.setText("Показать стартовый гайд" if ru else "Show welcome guide")
         wx_on = bool(getattr(self.island, "weather_enabled", True))
         self.lbl_wx.setText("ПОГОДА В ПРОСТОЕ" if ru else "IDLE WEATHER")
         self.btn_weather.setText(("Погода рядом с часами: Вкл" if wx_on else "Погода рядом с часами: Выкл") if ru else ("Weather near clock: On" if wx_on else "Weather near clock: Off"))
         self.inp_wx_city.setPlaceholderText("Город (пусто = авто по IP)" if ru else "City (empty = auto by IP)")
         self.btn_wx_save.setText("Применить" if ru else "Apply")
 
-        ver_now = getattr(self.island.updater, "current_version", "1.2.0")
+        ver_now = getattr(self.island.updater, "current_version", "1.3.0")
         auto_upd_on = bool(getattr(self.island, "auto_check_updates", True))
         self.lbl_upd.setText("ОБНОВЛЕНИЯ (GITHUB)" if ru else "UPDATES (GITHUB)")
         self.btn_upd_check.setText("Проверить обновления" if ru else "Check for updates")
@@ -2207,18 +2334,499 @@ class IslandSettingsWindow(QWidget):
             style_opt(b, c == self.island.lang)
         style_opt(self.btn_autostart, auto_on)
         style_opt(self.btn_pin_opt, pin_on)
+        style_opt(self.btn_priv_opt, priv_on)
         style_opt(self.btn_weather, wx_on)
         style_opt(self.btn_cover_theme, cov_th_on)
         style_opt(self.btn_auto_upd, auto_upd_on)
         style_opt(self.btn_lyrics, lyr_on)
         for sk, b in self.lyrics_style_btns.items():
             style_opt(b, lyr_on and sk == lyr_style)
+        for mk, b in self.lyrics_sub_btns.items():
+            style_opt(b, mk == sub_m)
         self.btn_back.set_colors(fg, card, border, accent)
         self.btn_close.set_colors(fg, card, border)
         self.update()
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton and e.position().y() < 52:
+            self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):
+        if self._drag_pos is not None and e.buttons() & Qt.MouseButton.LeftButton:
+            self.move(e.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, e):
+        self._drag_pos = None
+
+
+class GuideStepDots(QWidget):
+    def __init__(self, count: int = 4, parent=None):
+        super().__init__(parent)
+        self._count = count
+        self._cur = 0
+        self._accent = QColor("#60A5FA")
+        self._muted = QColor("#64748B")
+        self.setFixedSize(count * 16 + 20, 12)
+
+    def set_state(self, cur: int, accent: str, muted: str):
+        self._cur = cur
+        self._accent = QColor(accent)
+        self._muted = QColor(muted)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        x = 2.0
+        cy = self.height() * 0.5
+        for i in range(self._count):
+            active = i == self._cur
+            w = 18.0 if active else 6.0
+            c = self._accent if active else QColor(self._muted.red(), self._muted.green(), self._muted.blue(), 110)
+            p.setBrush(c)
+            p.drawRoundedRect(QRectF(x, cy - 3.0, w, 6.0), 3.0, 3.0)
+            x += w + 6.0
+        p.end()
+
+
+class GuideIllustrationWidget(QWidget):
+    def __init__(self, island, parent=None):
+        super().__init__(parent)
+        self.island = island
+        self._step = 0
+        self._phase = 0.0
+        self.setFixedHeight(198)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+
+    def set_running(self, on: bool):
+        if on:
+            if not self._timer.isActive():
+                self._timer.start(32)
+        else:
+            self._timer.stop()
+
+    def _tick(self):
+        self._phase += 0.032
+        self.update()
+
+    def set_step(self, step: int):
+        self._step = step
+        self.update()
+
+    def _mk_font(self, pt: float, weight, jp: bool = False) -> QFont:
+        fam = getattr(self.island, "font_family", "Segoe UI")
+        sc = {"Unbounded": 0.84, "Montserrat": 0.94, "JetBrains Mono": 0.90}.get(fam, 1.0)
+        f = QFont(fam)
+        if jp:
+            jf = getattr(self.island, "jp_font_family", "")
+            if jf:
+                f.setFamilies([fam, jf])
+        f.setPointSizeF(pt * sc)
+        f.setWeight(weight)
+        f.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        return f
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        w, h = float(self.width()), float(self.height())
+        th = self.island._th()
+        dark = bool(th.get("dark", False))
+        accent = QColor(th.get("accent", "#60A5FA"))
+        fg = QColor(th.get("menu_fg", "#F4F6FA" if dark else "#1F2430"))
+        muted = QColor(th.get("muted_hex", "#8A909E"))
+        bg = QColor(th.get("card_bg", "#14161D" if dark else "#FFFFFF"))
+        surf = QColor(255, 255, 255, 16) if dark else QColor(0, 0, 0, 10)
+        bdr = QColor(255, 255, 255, 28) if dark else QColor(0, 0, 0, 22)
+
+        outer = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        p.setBrush(bg)
+        p.setPen(QPen(bdr, 1.0))
+        p.drawRoundedRect(outer, 16.0, 16.0)
+
+        f_b = self._mk_font(9.2, QFont.Weight.DemiBold)
+        f_s = self._mk_font(7.4, QFont.Weight.Medium)
+        t = self._phase
+
+        if self._step == 0:
+            pill = QRectF(w * 0.5 - 128.0, 22.0, 256.0, 42.0)
+            p.setBrush(QColor(12, 14, 19) if dark else QColor(246, 248, 252))
+            p.setPen(QPen(accent, 1.25))
+            p.drawRoundedRect(pill, 21.0, 21.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 65))
+            p.drawRoundedRect(QRectF(pill.left() + 10.0, pill.top() + 9.0, 24.0, 24.0), 8.0, 8.0)
+            p.setFont(f_b)
+            p.setPen(fg)
+            p.drawText(QRectF(pill.left() + 44.0, pill.top(), 145.0, pill.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "after rain")
+            for bi in range(4):
+                bh = 7.0 + 9.0 * (0.5 + 0.5 * math.sin(t * 5.2 + bi * 1.15))
+                p.setBrush(accent)
+                p.drawRoundedRect(QRectF(pill.right() - 32.0 + bi * 5.0, pill.center().y() - bh * 0.5, 2.8, bh), 1.4, 1.4)
+
+            chips = [
+                ("ЛКМ", "Раскрыть островок") if self.island.lang == "ru" else ("LMB", "Expand island"),
+                ("ПКМ", "Меню и настройки") if self.island.lang == "ru" else ("RMB", "Menu & settings"),
+                ("Верхний край", "Показать скрытый") if self.island.lang == "ru" else ("Top edge", "Reveal hidden"),
+            ]
+            cw = (w - 48.0) / 3.0
+            for idx, (k, v) in enumerate(chips):
+                cr = QRectF(16.0 + idx * (cw + 8.0), 90.0, cw, 86.0)
+                p.setBrush(surf)
+                p.setPen(QPen(bdr, 0.9))
+                p.drawRoundedRect(cr, 12.0, 12.0)
+                p.setFont(f_b)
+                p.setPen(accent)
+                p.drawText(QRectF(cr.left() + 8, cr.top() + 14, cr.width() - 16, 22), Qt.AlignmentFlag.AlignCenter, k)
+                p.setFont(f_s)
+                p.setPen(muted)
+                p.drawText(QRectF(cr.left() + 8, cr.top() + 42, cr.width() - 16, 34), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, v)
+
+        elif self._step == 1:
+            card = QRectF(26.0, 14.0, w - 52.0, h - 28.0)
+            p.setBrush(surf)
+            p.setPen(QPen(bdr, 1.0))
+            p.drawRoundedRect(card, 16.0, 16.0)
+            p.setFont(f_s)
+            p.setPen(muted)
+            p.drawText(QRectF(card.left() + 14, card.top() + 12, card.width() - 28, 18), Qt.AlignmentFlag.AlignCenter, "Waiting in a car for a ride in the dark")
+            f_big = self._mk_font(11.4, QFont.Weight.DemiBold, jp=True)
+            p.setFont(f_big)
+            p.setPen(fg)
+            p.drawText(QRectF(card.left() + 14, card.top() + 40, card.width() - 28, 26), Qt.AlignmentFlag.AlignCenter, "月光が静かに照らす")
+            p.setFont(f_s)
+            p.setPen(accent)
+            p.drawText(QRectF(card.left() + 14, card.top() + 67, card.width() - 28, 18), Qt.AlignmentFlag.AlignCenter, "Gekko ga shizuka ni terasu")
+            p.setFont(self._mk_font(7.8, QFont.Weight.Medium, jp=True))
+            p.setPen(muted)
+            p.drawText(QRectF(card.left() + 14, card.top() + 92, card.width() - 28, 18), Qt.AlignmentFlag.AlignCenter, "夜の街を歩いていく")
+
+            prog = 0.28 + 0.44 * (0.5 + 0.5 * math.sin(t * 1.1))
+            by = card.bottom() - 24.0
+            bar = QRectF(card.left() + 20.0, by, card.width() - 40.0, 5.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bdr)
+            p.drawRoundedRect(bar, 2.5, 2.5)
+            p.setBrush(accent)
+            p.drawRoundedRect(QRectF(bar.left(), bar.top(), bar.width() * prog, 5.0), 2.5, 2.5)
+            hx = bar.left() + bar.width() * prog
+            p.drawEllipse(QPointF(hx, bar.center().y()), 5.0, 5.0)
+            sec = int(prog * 195)
+            tip = QRectF(hx - 21.0, by - 22.0, 42.0, 16.0)
+            p.setBrush(bg)
+            p.setPen(QPen(accent, 0.9))
+            p.drawRoundedRect(tip, 8.0, 8.0)
+            p.setFont(f_s)
+            p.setPen(fg)
+            p.drawText(tip, Qt.AlignmentFlag.AlignCenter, f"{sec // 60}:{sec % 60:02d}")
+
+        elif self._step == 2:
+            ru = self.island.lang == "ru"
+            tenth = int((t * 10) % 10)
+            sec_sw = int(t) % 60
+            cards = [
+                ("Полка" if ru else "Shelf", "Перетаскивай файлы и картинки" if ru else "Drop & drag files anywhere", "F"),
+                ("Буфер" if ru else "Clipboard", "Клик = мгновенная вставка" if ru else "1-click instant Ctrl+V paste", "C"),
+                ("Секундомер" if ru else "Stopwatch", f"00:{sec_sw:02d}.{tenth} · круги и таймер" if ru else f"00:{sec_sw:02d}.{tenth} · laps & timer", "T"),
+            ]
+            cw = (w - 48.0) / 3.0
+            for idx, (ttl, sub, sym) in enumerate(cards):
+                cr = QRectF(16.0 + idx * (cw + 8.0), 22.0, cw, h - 44.0)
+                p.setBrush(surf)
+                p.setPen(QPen(accent if idx == 2 else bdr, 1.0))
+                p.drawRoundedRect(cr, 14.0, 14.0)
+                badge = QRectF(cr.center().x() - 18.0, cr.top() + 18.0, 36.0, 36.0)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 42))
+                p.drawRoundedRect(badge, 11.0, 11.0)
+                p.setFont(f_b)
+                p.setPen(accent)
+                p.drawText(badge, Qt.AlignmentFlag.AlignCenter, sym)
+                p.setPen(fg)
+                p.drawText(QRectF(cr.left() + 8, cr.top() + 66, cr.width() - 16, 22), Qt.AlignmentFlag.AlignCenter, ttl)
+                p.setFont(f_s)
+                p.setPen(muted)
+                p.drawText(QRectF(cr.left() + 8, cr.top() + 92, cr.width() - 16, 46), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, sub)
+
+        else:
+            pill = QRectF(w * 0.5 - 140.0, 24.0, 280.0, 44.0)
+            p.setBrush(QColor(12, 14, 19) if dark else QColor(246, 248, 252))
+            p.setPen(QPen(bdr, 1.2))
+            p.drawRoundedRect(pill, 22.0, 22.0)
+            p.setFont(f_b)
+            p.setPen(fg)
+            p.drawText(QRectF(pill.left() + 20.0, pill.top(), 80.0, pill.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "23:45")
+            p.drawText(QRectF(pill.right() - 96.0, pill.top(), 46.0, pill.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, "+14°")
+            mcx, mcy = pill.right() - 24.0, pill.center().y()
+            p.setPen(QPen(fg, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(mcx - 2.2, mcy - 5.2, 4.4, 6.4), 2.2, 2.2)
+            p.drawArc(QRectF(mcx - 4.2, mcy - 2.4, 8.4, 6.6), 180 * 16, 180 * 16)
+            p.drawLine(QPointF(mcx, mcy + 4.2), QPointF(mcx, mcy + 6.0))
+            pulse_a = int(150 + 105 * (0.5 + 0.5 * math.sin(t * 4.0)))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(251, 146, 60, pulse_a))
+            p.drawEllipse(QPointF(mcx + 4.6, mcy - 4.4), 2.1, 2.1)
+
+            ru = self.island.lang == "ru"
+            notes = [
+                ("Погода рядом с часами" if ru else "Weather next to clock"),
+                ("Клик по микрофону = быстрый мут" if ru else "Click mic icon = instant mute"),
+                ("Обновления прямо в настройках" if ru else "1-click updates right in Settings"),
+            ]
+            p.setFont(f_s)
+            for idx, txt in enumerate(notes):
+                nr = QRectF(42.0, 90.0 + idx * 29.0, w - 84.0, 24.0)
+                p.setBrush(surf)
+                p.setPen(QPen(bdr, 0.8))
+                p.drawRoundedRect(nr, 10.0, 10.0)
+                p.setPen(fg)
+                p.drawText(nr, Qt.AlignmentFlag.AlignCenter, txt)
+
+        p.end()
+
+
+class WelcomeGuideWindow(QWidget):
+    def __init__(self, island, load_cfg_fn, save_cfg_fn):
+        super().__init__(None)
+        self.island = island
+        self._load_cfg = load_cfg_fn
+        self._save_cfg = save_cfg_fn
+        self._step = 0
+        self._drag_pos = None
+        self._slide_anim = None
+        self._open_anim = None
+        self.setWindowTitle("Island")
+        if not QApplication.windowIcon().isNull():
+            self.setWindowIcon(QApplication.windowIcon())
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window | Qt.WindowType.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.resize(510, 448)
+        self._build_ui()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        _disable_win11_dwm_border(int(self.winId()))
+        self.illus.set_running(True)
+
+    def hideEvent(self, event):
+        self.illus.set_running(False)
+        super().hideEvent(event)
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        self.shell = QFrame()
+        self.shell.setObjectName("shell")
+        root.addWidget(self.shell)
+
+        lay = QVBoxLayout(self.shell)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(12)
+
+        top = QHBoxLayout()
+        self.lbl_badge = QLabel()
+        self.lbl_badge.setObjectName("secLbl")
+        top.addWidget(self.lbl_badge)
+        top.addStretch()
+        self.btn_skip = QPushButton()
+        self.btn_skip.setObjectName("ghostBtn")
+        self.btn_skip.setFixedHeight(28)
+        self.btn_skip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_skip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_skip.clicked.connect(self._finish)
+        top.addWidget(self.btn_skip)
+        lay.addLayout(top)
+
+        self.content_wrap = QWidget()
+        c_lay = QVBoxLayout(self.content_wrap)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        c_lay.setSpacing(12)
+
+        self.illus = GuideIllustrationWidget(self.island)
+        c_lay.addWidget(self.illus)
+
+        self.lbl_title = QLabel()
+        self.lbl_title.setObjectName("titleLbl")
+        self.lbl_title.setWordWrap(True)
+        c_lay.addWidget(self.lbl_title)
+
+        self.lbl_body = QLabel()
+        self.lbl_body.setObjectName("mutedLbl")
+        self.lbl_body.setWordWrap(True)
+        c_lay.addWidget(self.lbl_body)
+        lay.addWidget(self.content_wrap)
+
+        lay.addStretch()
+
+        btm = QHBoxLayout()
+        btm.setSpacing(8)
+        self.step_dots = GuideStepDots(4)
+        btm.addWidget(self.step_dots)
+        btm.addStretch()
+        self.btn_prev = QPushButton()
+        self.btn_prev.setObjectName("ghostBtn")
+        self.btn_prev.setFixedHeight(34)
+        self.btn_prev.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_prev.clicked.connect(self._prev_step)
+        btm.addWidget(self.btn_prev)
+        self.btn_next = QPushButton()
+        self.btn_next.setObjectName("accentBtn")
+        self.btn_next.setFixedHeight(34)
+        self.btn_next.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_next.clicked.connect(self._next_step)
+        btm.addWidget(self.btn_next)
+        lay.addLayout(btm)
+
+    def _slides(self):
+        if self.island.lang == "ru":
+            return [
+                ("Знакомься — Island", "Живой островок в верхней части экрана. Кликай левой кнопкой, чтобы раскрыть панель, или правой — для быстрого меню и настроек."),
+                ("Музыка, текст и ромадзи", "Управляй любым плеером, наводи на полосу для точного времени, открывай полный текст кнопкой рядом с сердечком и включай перевод или ромадзи в настройках."),
+                ("Полка, Буфер и Секундомер", "Кидай файлы и картинки прямо на островок, вставляй историю буфера в один клик и переключай таймер на секундомер с кругами прямо внутри вкладки."),
+                ("Микрофон, Погода и Обновления", "В простое рядом с часами видна погода. Если программа использует микрофон, появится иконка — клик по ней сразу мутит микрофон. Обновления ставятся прямо из настроек."),
+            ]
+        return [
+            ("Meet Island", "A fluid top-center utility island for Windows. Left-click to expand the panel, or right-click for the quick menu and Settings."),
+            ("Music, Lyrics & Romaji", "Control any media player, hover the progress bar for exact timestamps, open the scrolling lyrics view, and enable Translation or Romaji subtitles in Settings."),
+            ("Shelf, Clipboard & Stopwatch", "Drop files or images onto the island, paste clipboard history in one click, and switch between Timer and Stopwatch with laps in one tap."),
+            ("Mic, Weather & In-App Updates", "Weather appears next to the clock when idle. A crisp mic icon appears whenever an app listens — click it to mute instantly. Install future updates directly from Settings."),
+        ]
+
+    def _refresh(self):
+        ru = self.island.lang == "ru"
+        th = self.island._th()
+        dark = bool(th.get("dark", False))
+        bg = th.get("menu_bg", "#14161D" if dark else "#FAF8F4")
+        fg = th.get("menu_fg", "#F4F6FA" if dark else "#1F2430")
+        card = th.get("card_bg", "#1B1E28" if dark else "#FFFFFF")
+        border = th.get("border_hex", "#2A2F3E" if dark else "#E6E2DA")
+        muted = th.get("muted_hex", "#8A909E")
+        accent = th.get("accent", "#60A5FA")
+        ac_q = QColor(accent)
+        acc_lum = 0.299 * ac_q.red() + 0.587 * ac_q.green() + 0.114 * ac_q.blue()
+        accent_fg = "#0A0A0D" if acc_lum > 165 else "#FFFFFF"
+        fam = getattr(self.island, "font_family", "Segoe UI")
+        sc = {"Unbounded": 0.84, "Montserrat": 0.94, "JetBrains Mono": 0.90}.get(fam, 1.0)
+        fs_t = max(13, int(round(16 * sc)))
+        fs_b = max(10, int(round(11.5 * sc)))
+        fs_s = max(9, int(round(10 * sc)))
+
+        app = QApplication.instance()
+        if app:
+            af = QFont(fam, 10)
+            af.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+            af.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+            app.setFont(af)
+
+        self.setStyleSheet(f"""
+        * {{ font-family: "{fam}"; color: {fg}; }}
+        QPushButton {{ outline: none; }}
+        #shell {{ background: {bg}; border: 1px solid {border}; border-radius: 18px; }}
+        #titleLbl {{ font-size: {fs_t}px; font-weight: 700; color: {fg}; }}
+        #secLbl {{ font-size: {fs_s}px; font-weight: 700; color: {muted}; letter-spacing: 0.8px; }}
+        #mutedLbl {{ font-size: {fs_b}px; color: {muted}; line-height: 1.45; }}
+        #accentBtn {{ background: {accent}; color: {accent_fg}; border: none; border-radius: 10px; padding: 6px 18px; font-size: {fs_b}px; font-weight: 600; }}
+        #ghostBtn {{ background: {card}; color: {fg}; border: 1px solid {border}; border-radius: 10px; padding: 6px 14px; font-size: {fs_b}px; }}
+        """)
+
+        slides = self._slides()
+        t, b = slides[self._step]
+        self.lbl_badge.setText(f"ISLAND · {self._step + 1} / {len(slides)}")
+        self.lbl_title.setText(t)
+        self.lbl_body.setText(b)
+        self.step_dots.set_state(self._step, accent, muted)
+        self.btn_skip.setText("Пропустить" if ru else "Skip")
+        self.btn_prev.setText("Назад" if ru else "Back")
+        self.btn_prev.setVisible(self._step > 0)
+        is_last = self._step == len(slides) - 1
+        self.btn_next.setText(("Начать" if is_last else "Далее") if ru else ("Get started" if is_last else "Next"))
+        self.illus.set_step(self._step)
+
+    def _animate_slide(self, direction: int):
+        eff = QGraphicsOpacityEffect(self.content_wrap)
+        self.content_wrap.setGraphicsEffect(eff)
+        a_op = QPropertyAnimation(eff, b"opacity", self)
+        a_op.setDuration(220)
+        a_op.setStartValue(0.0)
+        a_op.setEndValue(1.0)
+        a_op.setEasingCurve(QEasingCurve.Type.OutCubic)
+        end_pos = self.content_wrap.pos()
+        start_pos = QPoint(end_pos.x() + direction * 22, end_pos.y())
+        a_pos = QPropertyAnimation(self.content_wrap, b"pos", self)
+        a_pos.setDuration(240)
+        a_pos.setStartValue(start_pos)
+        a_pos.setEndValue(end_pos)
+        a_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
+        grp = QParallelAnimationGroup(self)
+        grp.addAnimation(a_op)
+        grp.addAnimation(a_pos)
+        grp.finished.connect(lambda: self.content_wrap.setGraphicsEffect(None))
+        self._slide_anim = grp
+        grp.start()
+
+    def _prev_step(self):
+        if self._step > 0:
+            self._step -= 1
+            self._refresh()
+            self._animate_slide(-1)
+
+    def _next_step(self):
+        if self._step < 3:
+            self._step += 1
+            self._refresh()
+            self._animate_slide(1)
+        else:
+            self._finish()
+
+    def _finish(self):
+        try:
+            cfg = self._load_cfg()
+            cfg["onboarding_done"] = True
+            self._save_cfg(cfg)
+        except Exception:
+            pass
+        self.hide()
+
+    def open_guide(self):
+        self._step = 0
+        self._refresh()
+        screen = QApplication.primaryScreen()
+        if screen:
+            geo = screen.availableGeometry()
+            tx = geo.x() + (geo.width() - self.width()) // 2
+            ty = geo.y() + (geo.height() - self.height()) // 2
+        else:
+            tx, ty = self.x(), self.y()
+        self.move(tx, ty + 14)
+        self.setWindowOpacity(0.0)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        a_op = QPropertyAnimation(self, b"windowOpacity", self)
+        a_op.setDuration(220)
+        a_op.setStartValue(0.0)
+        a_op.setEndValue(1.0)
+        a_op.setEasingCurve(QEasingCurve.Type.OutCubic)
+        a_pos = QPropertyAnimation(self, b"pos", self)
+        a_pos.setDuration(240)
+        a_pos.setStartValue(QPoint(tx, ty + 14))
+        a_pos.setEndValue(QPoint(tx, ty))
+        a_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
+        grp = QParallelAnimationGroup(self)
+        grp.addAnimation(a_op)
+        grp.addAnimation(a_pos)
+        self._open_anim = grp
+        grp.start()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and e.position().y() < 50:
             self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, e):

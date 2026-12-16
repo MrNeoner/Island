@@ -6,18 +6,21 @@ import math
 import os
 import re
 import struct
+import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
+import winreg
 import winsound
 from collections import deque
 from datetime import datetime, timezone
 
 import numpy as np
 import psutil
-from pycaw.pycaw import AudioUtilities
+from comtypes import CLSCTX_ALL
+from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
 
 from PyQt6.QtCore import (
     QEasingCurve,
@@ -58,11 +61,11 @@ from winrt.windows.media.control import (
 from winrt.windows.media import MediaPlaybackAutoRepeatMode
 from winrt.windows.storage.streams import DataReader
 
-from spotify_bridge import SpotifyBridge, CustomTrayPopup, IslandSettingsWindow, DiscordRPCBridge
+from spotify_bridge import SpotifyBridge, CustomTrayPopup, IslandSettingsWindow, DiscordRPCBridge, WelcomeGuideWindow
 
 
 IS_FROZEN = getattr(sys, "frozen", False)
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 GITHUB_REPO = "MrNeoner/Island"
 BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 EXE_DIR = os.path.dirname(sys.executable) if IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
@@ -379,11 +382,11 @@ STRINGS = {
         "toast_title": "Островок скрыт",
         "toast_sub": "Держи курсор у верхнего края 1 сек, чтобы открыть",
         "toast_btn": "Не показывать",
-        "focus_lbl": "Фокус 25/5",
-        "break_lbl": "Перерыв 5м",
+        "timer_sub_t": "Таймер",
+        "timer_sub_sw": "Секундомер",
+        "lap": "Круг",
+        "sw_hint": "Нажми «Круг» во время отсчёта для отсечки",
         "timer_done": "Таймер завершён",
-        "focus_done": "Фокус завершён · Перерыв 5м",
-        "break_done": "Перерыв окончен · В дело",
         "no_lyrics": "Текст для этого трека не найден",
     },
     "en": {
@@ -422,11 +425,11 @@ STRINGS = {
         "toast_title": "Island hidden",
         "toast_sub": "Hold cursor at the top edge for 1s to reveal",
         "toast_btn": "Don't show",
-        "focus_lbl": "Focus 25/5",
-        "break_lbl": "Break 5m",
+        "timer_sub_t": "Timer",
+        "timer_sub_sw": "Stopwatch",
+        "lap": "Lap",
+        "sw_hint": "Click Lap while running to record splits",
         "timer_done": "Timer finished",
-        "focus_done": "Focus done · 5m break",
-        "break_done": "Break over · Back to work",
         "no_lyrics": "No synced lyrics for this track",
     },
 }
@@ -622,6 +625,9 @@ def is_other_app_fullscreen(own_hwnd: int) -> bool:
         return False
 
 
+IS_WIN11 = sys.getwindowsversion().build >= 22000
+
+
 def disable_win11_dwm_border(hwnd: int):
     if not hwnd:
         return
@@ -629,10 +635,11 @@ def disable_win11_dwm_border(hwnd: int):
         dwm = ctypes.windll.dwmapi
         nc_policy = ctypes.c_int(1)
         dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 2, ctypes.byref(nc_policy), ctypes.sizeof(nc_policy))
-        corner = ctypes.c_int(1)
-        dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33, ctypes.byref(corner), ctypes.sizeof(corner))
-        border_none = ctypes.c_uint(0xFFFFFFFE)
-        dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 34, ctypes.byref(border_none), ctypes.sizeof(border_none))
+        if IS_WIN11:
+            corner = ctypes.c_int(1)
+            dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33, ctypes.byref(corner), ctypes.sizeof(corner))
+            border_none = ctypes.c_uint(0xFFFFFFFE)
+            dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 34, ctypes.byref(border_none), ctypes.sizeof(border_none))
     except Exception:
         pass
 
@@ -702,6 +709,8 @@ class AudioSpectrumWorker:
         self._running = False
 
     def _run(self):
+        import warnings
+        warnings.filterwarnings("ignore")
         import soundcard as sc
 
         sr = 48000
@@ -1200,9 +1209,249 @@ def _build_chime_wav(soft: bool = False) -> bytes:
 def play_island_chime(soft: bool = False):
     try:
         wav = _build_chime_wav(soft)
-        winsound.PlaySound(wav, winsound.SND_MEMORY | winsound.SND_ASYNC)
+        def _play():
+            try:
+                winsound.PlaySound(wav, winsound.SND_MEMORY)
+            except Exception:
+                pass
+        threading.Thread(target=_play, daemon=True).start()
     except Exception:
         pass
+
+
+class MicController:
+    def __init__(self):
+        self._vol = None
+        self._init()
+
+    def _init(self):
+        try:
+            mic = AudioUtilities.GetMicrophone()
+            if mic is not None:
+                iface = mic.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+                self._vol = iface.QueryInterface(IAudioEndpointVolume)
+        except Exception:
+            self._vol = None
+
+    def is_muted(self) -> bool:
+        if self._vol is None:
+            self._init()
+        if self._vol is None:
+            return False
+        try:
+            return bool(self._vol.GetMute())
+        except Exception:
+            self._vol = None
+            return False
+
+    def toggle_mute(self) -> bool:
+        if self._vol is None:
+            self._init()
+        if self._vol is None:
+            return False
+        try:
+            nxt = not bool(self._vol.GetMute())
+            self._vol.SetMute(int(nxt), None)
+            return nxt
+        except Exception:
+            self._vol = None
+            return False
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+def _fast_running_exes() -> set[str]:
+    names: set[str] = set()
+    k32 = ctypes.windll.kernel32
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snap == -1 or snap == ctypes.c_void_p(-1).value:
+        return names
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if k32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                if pe.szExeFile:
+                    names.add(pe.szExeFile.lower())
+                if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        k32.CloseHandle(snap)
+    return names
+
+
+def check_privacy_devices() -> tuple[bool, bool]:
+    running_exes = None
+    def _cap_active(cap: str) -> bool:
+        nonlocal running_exes
+        base = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\{cap}"
+        for sub in ("", r"\NonPackaged"):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base + sub) as k:
+                    i = 0
+                    while True:
+                        try:
+                            name = winreg.EnumKey(k, i)
+                            i += 1
+                        except OSError:
+                            break
+                        if name == "NonPackaged":
+                            continue
+                        try:
+                            with winreg.OpenKey(k, name) as sk:
+                                st, _ = winreg.QueryValueEx(sk, "LastUsedTimeStart")
+                                sp, _ = winreg.QueryValueEx(sk, "LastUsedTimeStop")
+                                if int(st) > 0 and int(sp) == 0:
+                                    if sub == r"\NonPackaged":
+                                        exe = os.path.basename(name.replace("#", "\\")).lower()
+                                        if running_exes is None:
+                                            running_exes = _fast_running_exes()
+                                        if exe in running_exes:
+                                            return True
+                                    else:
+                                        return True
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return False
+    return _cap_active("microphone"), _cap_active("webcam")
+
+
+_JP_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+_CYR_CHAR_RE = re.compile(r"[\u0400-\u04ff]")
+
+
+class LyricsTranslator(QObject):
+    translated_ready = pyqtSignal(str, str, dict)
+
+    def __init__(self):
+        super().__init__()
+        self._cache: dict[tuple[str, str], dict[str, str]] = {}
+        self._in_flight: set[tuple[str, str]] = set()
+        self._lock = threading.Lock()
+
+    def _tr_chunk(self, lines: list[str], mode: str) -> list[str]:
+        if not lines:
+            return []
+        if mode == "romaji":
+            joined = " ||| ".join(lines)
+            url = "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode({
+                "client": "gtx", "sl": "ja", "tl": "en", "dt": "rm", "q": joined,
+            })
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=7.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            rm_text = ""
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                for seg in data[0]:
+                    if isinstance(seg, list) and len(seg) >= 4 and seg[3]:
+                        rm_text += str(seg[3])
+            if not rm_text:
+                return []
+            parts = [s.strip() for s in re.split(r"\s*\|\s*\|\s*\|\s*", rm_text)]
+            if len(parts) == len(lines):
+                return parts
+            out = []
+            for single in lines:
+                try:
+                    u1 = "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode({
+                        "client": "gtx", "sl": "ja", "tl": "en", "dt": "rm", "q": single,
+                    })
+                    r1 = urllib.request.Request(u1, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(r1, timeout=5.0) as resp1:
+                        d1 = json.loads(resp1.read().decode("utf-8", errors="ignore"))
+                    s_rm = ""
+                    if isinstance(d1, list) and d1 and isinstance(d1[0], list):
+                        for seg in d1[0]:
+                            if isinstance(seg, list) and len(seg) >= 4 and seg[3]:
+                                s_rm += str(seg[3])
+                    out.append(s_rm.strip())
+                except Exception:
+                    out.append("")
+            return out
+        joined = "\n".join(lines)
+        url = "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode({
+            "client": "gtx", "sl": "auto", "tl": "ru", "dt": "t", "q": joined,
+        })
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=7.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        tr_text = ""
+        if isinstance(data, list) and data and isinstance(data[0], list):
+            for seg in data[0]:
+                if isinstance(seg, list) and seg and seg[0]:
+                    tr_text += str(seg[0])
+        return tr_text.splitlines() if tr_text else []
+
+    def translate_async(self, track_key: str, mode: str, lines: list[tuple[float, str]]):
+        if mode not in ("ru", "romaji") or not track_key or not lines:
+            return
+        ck = (track_key, mode)
+        with self._lock:
+            if ck in self._cache:
+                self.translated_ready.emit(track_key, mode, self._cache[ck])
+                return
+            if ck in self._in_flight:
+                return
+            self._in_flight.add(ck)
+
+        uniq: list[str] = []
+        seen: set[str] = set()
+        for _, txt in lines:
+            t = (txt or "").strip()
+            if not t or t in seen:
+                continue
+            if mode == "romaji" and not _JP_CHAR_RE.search(t):
+                continue
+            if mode == "ru" and _CYR_CHAR_RE.search(t) and not _JP_CHAR_RE.search(t):
+                continue
+            seen.add(t)
+            uniq.append(t)
+
+        def worker():
+            mapping: dict[str, str] = {}
+            try:
+                batch: list[str] = []
+                b_len = 0
+                for line in uniq:
+                    if batch and b_len + len(line) > 1200:
+                        res = self._tr_chunk(batch, mode)
+                        for src, dst in zip(batch, res):
+                            d = dst.strip()
+                            if d and d.lower() != src.lower():
+                                mapping[src] = d
+                        batch = []
+                        b_len = 0
+                    batch.append(line)
+                    b_len += len(line) + 1
+                if batch:
+                    res = self._tr_chunk(batch, mode)
+                    for src, dst in zip(batch, res):
+                        d = dst.strip()
+                        if d and d.lower() != src.lower():
+                            mapping[src] = d
+            except Exception:
+                pass
+            with self._lock:
+                self._cache[ck] = mapping
+                self._in_flight.discard(ck)
+            self.translated_ready.emit(track_key, mode, mapping)
+
+        threading.Thread(target=worker, daemon=True).start()
 
 
 class WeatherFetcher(QObject):
@@ -1217,7 +1466,7 @@ class WeatherFetcher(QObject):
         self._last_city_query = ""
 
     def _get_json(self, url: str, timeout: float = 6.0):
-        req = urllib.request.Request(url, headers={"User-Agent": "Island/1.2.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Island/1.3.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
@@ -1449,12 +1698,15 @@ class CoverFallbackFetcher(QObject):
 
 class UpdateChecker(QObject):
     result_ready = pyqtSignal(dict)
+    download_progress = pyqtSignal(int)
+    download_finished = pyqtSignal(bool, str)
 
     def __init__(self, current_version: str = APP_VERSION, repo: str = GITHUB_REPO):
         super().__init__()
         self.current_version = current_version
         self.repo = repo
         self._busy = False
+        self._downloading = False
 
     def _ver_tuple(self, s: str) -> tuple:
         nums = re.findall(r"\d+", s or "")
@@ -1466,7 +1718,8 @@ class UpdateChecker(QObject):
         self._busy = True
 
         def worker():
-            res = {"ok": False, "has_update": False, "latest": "", "url": f"https://github.com/{self.repo}/releases"}
+            default_dl = f"https://github.com/{self.repo}/releases/latest/download/Island_Setup.exe"
+            res = {"ok": False, "has_update": False, "latest": "", "url": f"https://github.com/{self.repo}/releases", "asset_url": default_dl}
             try:
                 req = urllib.request.Request(
                     f"https://api.github.com/repos/{self.repo}/releases/latest",
@@ -1477,12 +1730,69 @@ class UpdateChecker(QObject):
                         data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                         tag = str(data.get("tag_name") or "").strip()
                         html_url = str(data.get("html_url") or res["url"]).strip()
+                        asset_url = default_dl
+                        for a in data.get("assets") or []:
+                            if isinstance(a, dict) and str(a.get("name", "")).lower().endswith(".exe"):
+                                dl = str(a.get("browser_download_url") or "").strip()
+                                if dl:
+                                    asset_url = dl
+                                    break
                         has_upd = self._ver_tuple(tag) > self._ver_tuple(self.current_version)
-                        res = {"ok": True, "has_update": has_upd, "latest": tag or f"v{self.current_version}", "url": html_url}
+                        res = {"ok": True, "has_update": has_upd, "latest": tag or f"v{self.current_version}", "url": html_url, "asset_url": asset_url}
             except Exception:
                 pass
             self._busy = False
             self.result_ready.emit(res)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def download_and_install_async(self, url: str):
+        if self._downloading or not url:
+            return
+        self._downloading = True
+
+        def worker():
+            setup_path = os.path.join(DATA_DIR, "Island_Setup_update.exe")
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": f"Island/{self.current_version}"})
+                with urllib.request.urlopen(req, timeout=45.0) as resp:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    done = 0
+                    last_pct = -1
+                    with open(setup_path, "wb") as f:
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            done += len(chunk)
+                            if total > 0:
+                                pct = min(100, int(done * 100 / total))
+                                if pct != last_pct:
+                                    last_pct = pct
+                                    self.download_progress.emit(pct)
+                self.download_progress.emit(100)
+                exe_target = sys.executable if IS_FROZEN else os.path.join(EXE_DIR, "Island.exe")
+                bat_path = os.path.join(DATA_DIR, "island_apply_update.cmd")
+                bat_body = (
+                    "@echo off\r\n"
+                    f"start \"\" /wait \"{setup_path}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS\r\n"
+                    f"del /f /q \"{setup_path}\" >nul 2>&1\r\n"
+                    f"if exist \"{exe_target}\" start \"\" \"{exe_target}\"\r\n"
+                    "del /f /q \"%~f0\" >nul 2>&1\r\n"
+                )
+                with open(bat_path, "w", encoding="utf-8") as bf:
+                    bf.write(bat_body)
+                subprocess.Popen(
+                    ["cmd.exe", "/c", bat_path],
+                    creationflags=0x08000000 | 0x00000008,
+                    close_fds=True,
+                )
+                self._downloading = False
+                self.download_finished.emit(True, "")
+            except Exception as exc:
+                self._downloading = False
+                self.download_finished.emit(False, str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1653,6 +1963,10 @@ class LiquidIsland(QWidget):
         self.lyrics_style = cfg.get("lyrics_style", "fill")
         if self.lyrics_style not in ("fill", "karaoke", "typewriter"):
             self.lyrics_style = "fill"
+        self.lyrics_sub_mode = cfg.get("lyrics_sub_mode", "off")
+        if self.lyrics_sub_mode not in ("off", "ru", "romaji"):
+            self.lyrics_sub_mode = "off"
+        self.privacy_indicator_enabled = bool(cfg.get("privacy_indicator_enabled", True))
         try:
             self.lyrics_offset = clamp(float(cfg.get("lyrics_offset", 0.0)), -3.0, 3.0)
         except Exception:
@@ -1754,6 +2068,7 @@ class LiquidIsland(QWidget):
         self.is_scrubbing = False
         self.scrub_ratio = 0.0
         self.bar_hover = False
+        self.bar_hover_ratio = 0.0
         self.bar_hit_rect = QRectF()
 
         self.timer_total = 25 * 60
@@ -1761,8 +2076,14 @@ class LiquidIsland(QWidget):
         self.timer_running = False
         self.timer_last_tick = time.monotonic()
         self.timer_finished_flash = 0.0
-        self.timer_focus_mode = False
-        self.timer_focus_phase = "work"
+        self.timer_submode = "timer"
+        self.sw_elapsed = 0.0
+        self.sw_running = False
+        self.sw_last_tick = time.monotonic()
+        self.sw_laps: list[float] = []
+        self.btn_t_seg_timer = QRectF()
+        self.btn_t_seg_sw = QRectF()
+        self.btn_sw_lap = QRectF()
         self.timer_alert_until = 0.0
         self.timer_alert_text = ""
 
@@ -1785,15 +2106,25 @@ class LiquidIsland(QWidget):
         self.btn_repeat_rect = QRectF()
         self.btn_like_rect = QRectF()
         self.btn_music_lyrics_rect = QRectF()
+        self.btn_mic_compact_rect = QRectF()
+        self.btn_mic_exp_rect = QRectF()
         self.music_lyrics_view = False
+        self._music_lyr_t = 0.0
         self._lyric_scroll_y = 0.0
         self._exp_lyric_rects: list[tuple[QRectF, float]] = []
+        self._lyric_subs: dict[str, str] = {}
+        self.mic_ctrl = MicController()
+        self.mic_active = False
+        self.cam_active = False
+        self.mic_muted = False
         self.media_liked = False
         self._last_sp_sync_key = ""
         self.spotify = SpotifyBridge(load_config, save_config)
         self.spotify.state_synced.connect(self._on_spotify_synced)
         self.lyrics_fetcher = LyricsFetcher()
         self.lyrics_fetcher.lyrics_ready.connect(self._on_lyrics_ready)
+        self.lyrics_translator = LyricsTranslator()
+        self.lyrics_translator.translated_ready.connect(self._on_lyrics_translated)
         self.weather_fetcher = WeatherFetcher()
         self.weather_fetcher.weather_ready.connect(self._on_weather_ready)
         self.weather_timer = QTimer(self)
@@ -1811,6 +2142,8 @@ class LiquidIsland(QWidget):
         self.updater = UpdateChecker(APP_VERSION, GITHUB_REPO)
         self.last_update_info = None
         self.updater.result_ready.connect(self._on_update_checked)
+        self.updater.download_progress.connect(self._on_update_progress)
+        self.updater.download_finished.connect(self._on_update_finished)
         if self.auto_check_updates:
             QTimer.singleShot(8000, self.updater.check_async)
         self._lyric_track_key = ""
@@ -1831,6 +2164,9 @@ class LiquidIsland(QWidget):
         self.tray_popup = CustomTrayPopup(self)
         self.peek_tab = EdgePeekTab(self)
         self.settings_win = None
+        self.welcome_win = None
+        if not cfg.get("onboarding_done", False):
+            QTimer.singleShot(900, self.open_welcome_guide)
         self.timer_preset_rects = {}
         self.btn_timer_toggle = QRectF()
         self.btn_timer_reset = QRectF()
@@ -1860,16 +2196,12 @@ class LiquidIsland(QWidget):
 
         self.audio_worker = AudioSpectrumWorker()
 
-        try:
-            ctypes.windll.winmm.timeBeginPeriod(1)
-        except Exception:
-            pass
         self._last_frame_time = time.monotonic()
-        self._cur_interval_ms = 8
+        self._cur_interval_ms = 16
         self.anim_timer = QTimer(self)
         self.anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.anim_timer.timeout.connect(self._tick)
-        self.anim_timer.start(8)
+        self.anim_timer.start(16)
 
         psutil.cpu_percent(interval=None)
         self.sys_timer = QTimer(self)
@@ -2194,6 +2526,11 @@ class LiquidIsland(QWidget):
             self.settings_win = IslandSettingsWindow(self, THEMES, THEME_ORDER, self.spotify)
         self.settings_win.animate_open()
 
+    def open_welcome_guide(self):
+        if self.welcome_win is None:
+            self.welcome_win = WelcomeGuideWindow(self, load_config, save_config)
+        self.welcome_win.open_guide()
+
     def _on_spotify_synced(self, data: dict):
         if "liked" in data:
             self.media_liked = bool(data["liked"])
@@ -2277,6 +2614,24 @@ class LiquidIsland(QWidget):
         self._remember_fg_window()
         if self.expanded and self.mode == "system":
             self._sample_system()
+        if self.privacy_indicator_enabled:
+            self._priv_tick = (getattr(self, "_priv_tick", 0) + 1) % 3
+            if self._priv_tick == 1 and not getattr(self, "_priv_busy", False):
+                self._priv_busy = True
+                def _bg_priv():
+                    try:
+                        ma, ca = check_privacy_devices()
+                        mm = self.mic_ctrl.is_muted() if ma else False
+                        if ma != self.mic_active or ca != self.cam_active or mm != self.mic_muted:
+                            self.mic_active = ma
+                            self.cam_active = ca
+                            self.mic_muted = mm
+                            QTimer.singleShot(0, self.update)
+                    except Exception:
+                        pass
+                    finally:
+                        self._priv_busy = False
+                threading.Thread(target=_bg_priv, daemon=True).start()
         self._poll_drop_inbox()
 
     def _poll_drop_inbox(self):
@@ -2392,6 +2747,41 @@ class LiquidIsland(QWidget):
         self._wake_fast()
         self.update()
 
+    def set_lyrics_sub_mode(self, mode: str):
+        if mode not in ("off", "ru", "romaji") or mode == self.lyrics_sub_mode:
+            return
+        self.lyrics_sub_mode = mode
+        self._lyric_subs = {}
+        cfg = load_config()
+        cfg["lyrics_sub_mode"] = mode
+        save_config(cfg)
+        if mode != "off" and self._lyric_track_key and self._lyric_lines:
+            self.lyrics_translator.translate_async(self._lyric_track_key, mode, self._lyric_lines)
+        self._wake_fast()
+        self.update()
+
+    def set_privacy_indicator(self, enabled: bool):
+        self.privacy_indicator_enabled = bool(enabled)
+        cfg = load_config()
+        cfg["privacy_indicator_enabled"] = self.privacy_indicator_enabled
+        save_config(cfg)
+        if not self.privacy_indicator_enabled:
+            self.mic_active = False
+            self.cam_active = False
+        self.update()
+
+    def _on_lyrics_translated(self, track_key: str, mode: str, mapping: dict):
+        if track_key != self._lyric_track_key or mode != self.lyrics_sub_mode:
+            return
+        self._lyric_subs = dict(mapping)
+        self._wake_fast()
+        self.update()
+
+    def _toggle_mic_mute(self):
+        self.mic_muted = self.mic_ctrl.toggle_mute()
+        self._wake_fast()
+        self.update()
+
     def _refresh_weather(self):
         if self.weather_enabled:
             self.weather_fetcher.fetch_async(self.weather_city)
@@ -2454,6 +2844,19 @@ class LiquidIsland(QWidget):
         self.last_update_info = info
         if self.settings_win and self.settings_win.isVisible():
             self.settings_win.on_update_result(info)
+
+    def _on_update_progress(self, pct: int):
+        if self.settings_win is not None:
+            self.settings_win.on_update_progress(pct)
+
+    def _on_update_finished(self, ok: bool, err: str):
+        if self.settings_win is not None:
+            self.settings_win.on_update_finished(ok, err)
+        if ok:
+            QTimer.singleShot(250, self.quit_app)
+
+    def install_update_now(self, url: str):
+        self.updater.download_and_install_async(url)
 
     def _build_cover_palette(self, col: QColor):
         base = THEMES[self.theme_key]
@@ -2549,7 +2952,10 @@ class LiquidIsland(QWidget):
         if track_key != self._lyric_track_key:
             return
         self._lyric_lines = list(lines)
+        self._lyric_subs = {}
         self._lyric_cur_idx = -1
+        if self.lyrics_sub_mode != "off" and self._lyric_lines:
+            self.lyrics_translator.translate_async(track_key, self.lyrics_sub_mode, self._lyric_lines)
         self._wake_fast()
         self.update()
 
@@ -2812,34 +3218,20 @@ class LiquidIsland(QWidget):
             self.timer_last_tick = now_m
             self.timer_remaining = max(0.0, self.timer_remaining - elapsed)
             if self.timer_remaining <= 0.0:
+                self.timer_running = False
                 self.timer_finished_flash = now_m + 3.5
-                if self.timer_focus_mode:
-                    if self.timer_focus_phase == "work":
-                        self.timer_focus_phase = "break"
-                        self.timer_total = 5 * 60
-                        self.timer_remaining = 5 * 60.0
-                        self.timer_running = True
-                        self.timer_alert_text = self._tr("focus_done")
-                        self.timer_alert_until = now_m + 8.0
-                        play_island_chime(soft=False)
-                    else:
-                        self.timer_focus_phase = "work"
-                        self.timer_total = 25 * 60
-                        self.timer_remaining = 25 * 60.0
-                        self.timer_running = False
-                        self.timer_alert_text = self._tr("break_done")
-                        self.timer_alert_until = now_m + 8.0
-                        play_island_chime(soft=True)
-                else:
-                    self.timer_running = False
-                    self.timer_alert_text = self._tr("timer_done")
-                    self.timer_alert_until = now_m + 8.0
-                    play_island_chime(soft=False)
+                self.timer_alert_text = self._tr("timer_done")
+                self.timer_alert_until = now_m + 8.0
+                play_island_chime(soft=False)
                 if self.unpinned_hidden:
                     self._reveal_from_edge(expand=False)
                 self._wake_fast()
         else:
             self.timer_last_tick = now_m
+
+        if self.sw_running:
+            self.sw_elapsed += max(0.0, now_m - self.sw_last_tick)
+        self.sw_last_tick = now_m
 
         tab_anim = False
         if self._tab_t < 1.0:
@@ -2904,22 +3296,36 @@ class LiquidIsland(QWidget):
                     self._lyric_line_t = 0.0
                     line_ts = self._lyric_lines[new_idx][0] if new_idx >= 0 else pos_s
                     self._lyric_line_start_pos = line_ts
-                    nat_dur = clamp(len(nxt_txt) * 0.068 + 0.55, 0.9, 5.2)
+                    is_jp_line = bool(_JP_CHAR_RE.search(nxt_txt))
+                    if is_jp_line:
+                        nat_dur = clamp(len(nxt_txt) * 0.30 + 1.15, 2.6, 8.5)
+                    else:
+                        nat_dur = clamp(len(nxt_txt) * 0.105 + 0.85, 2.2, 6.4)
                     if new_idx >= 0 and new_idx + 1 < len(self._lyric_lines):
                         gap = max(0.55, self._lyric_lines[new_idx + 1][0] - line_ts)
-                        self._lyric_type_dur = clamp(min(gap * 0.88, nat_dur * 1.35), 0.75, 6.2)
+                        if is_jp_line:
+                            self._lyric_type_dur = clamp(min(gap * 0.96, nat_dur), 0.85, 8.5)
+                        else:
+                            self._lyric_type_dur = clamp(min(gap * 0.97, nat_dur), 0.75, 6.8)
                     else:
                         self._lyric_type_dur = nat_dur
                     self._lyric_type_t = clamp((pos_s - line_ts) / max(0.5, self._lyric_type_dur), 0.0, 1.0)
                     lyrics_anim = True
 
         scroll_target = float(max(0, self._lyric_cur_idx))
-        if abs(scroll_target - self._lyric_scroll_y) > 0.005:
-            self._lyric_scroll_y += (scroll_target - self._lyric_scroll_y) * (1.0 - math.exp(-10.0 * dt))
-            if self.expanded and self.mode == "music" and self.music_lyrics_view:
+        if abs(scroll_target - self._lyric_scroll_y) > 0.004:
+            self._lyric_scroll_y += (scroll_target - self._lyric_scroll_y) * (1.0 - math.exp(-7.5 * dt))
+            if self.expanded and self.mode == "music" and (self.music_lyrics_view or self._music_lyr_t > 0.01):
                 lyrics_anim = True
         else:
             self._lyric_scroll_y = scroll_target
+
+        ml_target = 1.0 if self.music_lyrics_view else 0.0
+        if abs(ml_target - self._music_lyr_t) > 0.004:
+            self._music_lyr_t += (ml_target - self._music_lyr_t) * (1.0 - math.exp(-11.0 * dt))
+            lyrics_anim = True
+        else:
+            self._music_lyr_t = ml_target
 
         intro_done = (now_m - self._lyric_track_started_at) >= 1.8
         dock_target = 1.0 if (lyrics_ready and intro_done) else 0.0
@@ -2939,17 +3345,18 @@ class LiquidIsland(QWidget):
                 b = self.audio_worker.bands
                 vocal = clamp(0.25 * b[1] + 0.55 * b[2] + 0.20 * b[3], 0.0, 1.0)
                 self._lyric_vocal_s += (vocal - self._lyric_vocal_s) * (1.0 - math.exp(-10.0 * dt))
-                mult = 0.90 + 0.20 * (self._lyric_vocal_s ** 0.85)
+                mult = 0.95 + 0.10 * (self._lyric_vocal_s ** 0.85)
             else:
                 mult = 1.0
             dur_s = max(0.5, self._lyric_type_dur)
             time_frac = clamp((self._current_track_pos(now_m) + self.lyrics_offset - self._lyric_line_start_pos) / dur_s, 0.0, 1.0)
             err = time_frac - self._lyric_type_t
-            speed = (1.0 / dur_s) * mult + err * 3.5
+            speed = (1.0 / dur_s) * mult + err * 4.5
             self._lyric_type_t = clamp(self._lyric_type_t + dt * max(0.0, speed), 0.0, 1.0)
             typing_active = True
 
-        two_lines = len(self._lyric_wrapped) >= 2
+        sub_has = bool(self.lyrics_sub_mode != "off" and self._lyric_subs.get(self._lyric_cur_text.strip(), ""))
+        two_lines = (len(self._lyric_wrapped) >= 2) or sub_has
         if alert_active:
             w_target = 296.0
             h_target = self.COMPACT_H
@@ -2979,7 +3386,9 @@ class LiquidIsland(QWidget):
             desired_ms = 90
         elif self.expanded:
             desired_ms = 60
-        elif self.timer_running:
+        elif self.sw_running and self.expanded and self.mode == "timer":
+            desired_ms = 50
+        elif self.timer_running or self.sw_running:
             desired_ms = 250
         else:
             desired_ms = 1000
@@ -3199,7 +3608,9 @@ class LiquidIsland(QWidget):
         self.bar_hover = False
 
         if self.expanded and self.expand_t > 0.7:
-            if self.btn_pin_rect.contains(pos):
+            if self.btn_mic_exp_rect.contains(pos):
+                self.hovered_btn = "mic"
+            elif self.btn_pin_rect.contains(pos):
                 self.hovered_btn = "pin"
             elif self.btn_close_rect.contains(pos):
                 self.hovered_btn = "close"
@@ -3213,6 +3624,9 @@ class LiquidIsland(QWidget):
                 if self.mode == "music":
                     if self.bar_hit_rect.contains(pos) and int(self.media.get("duration") or 0) > 0:
                         self.bar_hover = True
+                        if self.bar_hit_rect.width() > 0:
+                            self.bar_hover_ratio = clamp((pos.x() - self.bar_hit_rect.left()) / self.bar_hit_rect.width(), 0.0, 1.0)
+                        self.update()
                     elif self.btn_music_lyrics_rect.contains(pos):
                         self.hovered_btn = "music_lyrics"
                     elif self.btn_like_rect.contains(pos):
@@ -3248,10 +3662,17 @@ class LiquidIsland(QWidget):
                             self.hovered_btn = f"clip:{i}"
                             break
                 elif self.mode == "timer":
-                    for mins, r in self.timer_preset_rects.items():
-                        if r.contains(pos):
-                            self.hovered_btn = f"preset:{mins}"
-                            break
+                    if self.btn_t_seg_timer.contains(pos):
+                        self.hovered_btn = "t_seg_timer"
+                    elif self.btn_t_seg_sw.contains(pos):
+                        self.hovered_btn = "t_seg_sw"
+                    elif self.timer_submode == "timer":
+                        for mins, r in self.timer_preset_rects.items():
+                            if r.contains(pos):
+                                self.hovered_btn = f"preset:{mins}"
+                                break
+                    elif self.btn_sw_lap.contains(pos):
+                        self.hovered_btn = "sw_lap"
                     if self.btn_timer_toggle.contains(pos):
                         self.hovered_btn = "timer_toggle"
                     elif self.btn_timer_reset.contains(pos):
@@ -3294,6 +3715,9 @@ class LiquidIsland(QWidget):
             return
 
         if not self.expanded:
+            if self.privacy_indicator_enabled and self.mic_active and self.btn_mic_compact_rect.contains(pos):
+                self._toggle_mic_mute()
+                return
             if time.monotonic() < self.timer_alert_until:
                 self.timer_alert_until = 0.0
                 self._wake_fast()
@@ -3308,6 +3732,9 @@ class LiquidIsland(QWidget):
             self.activateWindow()
             return
 
+        if self.btn_mic_exp_rect.contains(pos) and self.mic_active:
+            self._toggle_mic_mute()
+            return
         if self.btn_close_rect.contains(pos):
             if not self.pinned:
                 self._hide_unpinned()
@@ -3419,6 +3846,31 @@ class LiquidIsland(QWidget):
                     self._paste_clipboard_item(self.clip_items[i])
                     return
         elif self.mode == "timer":
+            if self.btn_t_seg_timer.contains(pos):
+                self.timer_submode = "timer"
+                self.update()
+                return
+            if self.btn_t_seg_sw.contains(pos):
+                self.timer_submode = "stopwatch"
+                self.update()
+                return
+            if self.timer_submode == "stopwatch":
+                if self.btn_timer_toggle.contains(pos):
+                    self.sw_running = not self.sw_running
+                    self.sw_last_tick = time.monotonic()
+                    self._wake_fast()
+                    self.update()
+                elif self.btn_sw_lap.contains(pos) and self.sw_elapsed > 0.05:
+                    self.sw_laps.insert(0, self.sw_elapsed)
+                    if len(self.sw_laps) > 8:
+                        self.sw_laps.pop()
+                    self.update()
+                elif self.btn_timer_reset.contains(pos):
+                    self.sw_running = False
+                    self.sw_elapsed = 0.0
+                    self.sw_laps.clear()
+                    self.update()
+                return
             if getattr(self, "btn_timer_minus", QRectF()).contains(pos):
                 new_sec = max(15, int(self.timer_remaining) - 60)
                 self.timer_remaining = float(new_sec)
@@ -3436,17 +3888,9 @@ class LiquidIsland(QWidget):
                 return
             for mins, r in self.timer_preset_rects.items():
                 if r.contains(pos):
-                    if mins == "focus":
-                        self.timer_focus_mode = True
-                        self.timer_focus_phase = "work"
-                        self.timer_total = 25 * 60
-                        self.timer_remaining = 25 * 60.0
-                        self.timer_running = False
-                    else:
-                        self.timer_focus_mode = False
-                        self.timer_total = mins * 60
-                        self.timer_remaining = float(mins * 60)
-                        self.timer_running = False
+                    self.timer_total = mins * 60
+                    self.timer_remaining = float(mins * 60)
+                    self.timer_running = False
                     self.update()
                     return
             if self.btn_timer_toggle.contains(pos):
@@ -3456,9 +3900,6 @@ class LiquidIsland(QWidget):
                 self.timer_last_tick = time.monotonic()
             elif self.btn_timer_reset.contains(pos):
                 self.timer_running = False
-                if self.timer_focus_mode:
-                    self.timer_focus_phase = "work"
-                    self.timer_total = 25 * 60
                 self.timer_remaining = float(self.timer_total)
 
     def mouseReleaseEvent(self, event):
@@ -3932,6 +4373,90 @@ class LiquidIsland(QWidget):
         p.drawText(QRectF(pr.right() - 40, pr.top(), 30, ph), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, f"{self.vol_level}%")
         p.restore()
 
+    def _draw_fitted_sub(self, p: QPainter, rect: QRectF, text: str, start_pt: float, min_pt: float, col: QColor, prog: float = 0.0):
+        pt = start_pt
+        sf = self._font(pt, QFont.Weight.Normal)
+        sfm = QFontMetrics(sf)
+        tw = sfm.horizontalAdvance(text)
+        max_w = max(20.0, rect.width() - 4.0)
+        while tw > max_w and pt > min_pt:
+            pt = max(min_pt, pt - 0.35)
+            sf = self._font(pt, QFont.Weight.Normal)
+            sfm = QFontMetrics(sf)
+            tw = sfm.horizontalAdvance(text)
+        p.save()
+        p.setClipRect(rect)
+        p.setFont(sf)
+        p.setPen(col)
+        if tw <= max_w:
+            p.drawText(rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, text)
+        else:
+            overflow = tw - max_w + 4.0
+            shift = clamp(prog, 0.0, 1.0) * overflow
+            p.drawText(
+                QRectF(rect.left() + 2.0 - shift, rect.top(), tw + 8.0, rect.height()),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                text,
+            )
+        p.restore()
+
+    def _draw_privacy_glyph(self, p: QPainter, cx: float, cy: float, mic_active: bool, cam_active: bool, mic_muted: bool):
+        p.save()
+        if cam_active and not mic_active:
+            col = QColor("#34D399")
+            p.setPen(QPen(col, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(cx - 5.0, cy - 3.2, 6.8, 6.4), 1.6, 1.6)
+            tri = QPainterPath()
+            tri.moveTo(cx + 2.0, cy - 1.2)
+            tri.lineTo(cx + 5.2, cy - 3.0)
+            tri.lineTo(cx + 5.2, cy + 3.0)
+            tri.lineTo(cx + 2.0, cy + 1.2)
+            tri.closeSubpath()
+            p.drawPath(tri)
+        else:
+            col = QColor("#F87171") if mic_muted else self._c("text", 215)
+            p.setPen(QPen(col, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(cx - 2.1, cy - 5.0, 4.2, 6.2), 2.1, 2.1)
+            arc_r = QRectF(cx - 4.0, cy - 2.4, 8.0, 6.4)
+            p.drawArc(arc_r, 180 * 16, 180 * 16)
+            p.drawLine(QPointF(cx, cy + 4.0), QPointF(cx, cy + 5.6))
+            p.drawLine(QPointF(cx - 2.2, cy + 5.6), QPointF(cx + 2.2, cy + 5.6))
+            if mic_muted:
+                p.setPen(QPen(QColor("#F87171"), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(cx - 4.6, cy + 4.6), QPointF(cx + 4.6, cy - 4.6))
+            else:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#FB923C"))
+                p.drawEllipse(QPointF(cx + 4.2, cy - 4.2), 1.8, 1.8)
+            if cam_active:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#34D399"))
+                p.drawEllipse(QPointF(cx + 4.2, cy + 4.0), 1.6, 1.6)
+        p.restore()
+
+    def _draw_bar_time_tooltip(self, p: QPainter, bar_rect: QRectF, ratio: float, dur: int):
+        if dur <= 0:
+            return
+        sec = int(round(clamp(ratio, 0.0, 1.0) * dur))
+        txt = fmt_time(sec)
+        f = self._font(6.8, QFont.Weight.DemiBold)
+        p.save()
+        p.setFont(f)
+        tw = QFontMetrics(f).horizontalAdvance(txt) + 12.0
+        th = 17.0
+        hx = bar_rect.left() + bar_rect.width() * clamp(ratio, 0.0, 1.0)
+        tx = clamp(hx - tw * 0.5, bar_rect.left(), bar_rect.right() - tw)
+        ty = bar_rect.top() - th - 5.0
+        tr = QRectF(tx, ty, tw, th)
+        p.setBrush(self._c("bg_top", 245))
+        p.setPen(QPen(self._c("border"), 0.9))
+        p.drawRoundedRect(tr, 8.5, 8.5)
+        p.setPen(self._c("text", 245))
+        p.drawText(tr, Qt.AlignmentFlag.AlignCenter, txt)
+        p.restore()
+
     def _draw_weather_icon(self, p: QPainter, cx: float, cy: float, code: int, is_day: bool):
         p.save()
         accent_c = QColor(self._th().get("accent", "#60A5FA"))
@@ -4021,6 +4546,7 @@ class LiquidIsland(QWidget):
             p.restore()
             return
 
+        self.btn_mic_compact_rect = QRectF()
         has_media = bool(self.media.get("hasSession"))
         playing = self.media.get("status") == "Playing"
         idle_weather = (not has_media or not self.media.get("title")) and not self.timer_running and self.weather_enabled and isinstance(self.weather_data, dict)
@@ -4030,12 +4556,19 @@ class LiquidIsland(QWidget):
         self._draw_cover(p, cov_rect, 8.0)
 
         right_edge = rect.right() - 32.0
-        if self.timer_running:
-            t_str = fmt_time(int(math.ceil(self.timer_remaining)))
+        if self.privacy_indicator_enabled and (self.mic_active or self.cam_active):
+            dcx = rect.right() - 14.0
+            dcy = rect.center().y()
+            self.btn_mic_compact_rect = QRectF(dcx - 9.5, dcy - 9.5, 19.0, 19.0)
+            self._draw_privacy_glyph(p, dcx, dcy, self.mic_active, self.cam_active, self.mic_muted)
+            right_edge = dcx - 32.0
+        if self.timer_running or self.sw_running:
+            t_str = fmt_time(int(math.ceil(self.timer_remaining))) if self.timer_running else fmt_time(int(self.sw_elapsed))
             f_t = self._font(7.5, QFont.Weight.DemiBold)
             p.setFont(f_t)
             tw = QFontMetrics(f_t).horizontalAdvance(t_str) + 12
-            tr = QRectF(rect.right() - tw - 8, rect.center().y() - 9.5, tw, 19)
+            tr_right = (self.btn_mic_compact_rect.left() - 2) if not self.btn_mic_compact_rect.isNull() else (rect.right() - 8)
+            tr = QRectF(tr_right - tw, rect.center().y() - 9.5, tw, 19)
             p.setPen(QPen(self._c("border"), 0.8))
             p.setBrush(self._c("surface"))
             p.drawRoundedRect(tr, 9.5, 9.5)
@@ -4050,7 +4583,8 @@ class LiquidIsland(QWidget):
             f_w = self._font(8.2, QFont.Weight.DemiBold)
             p.setFont(f_w)
             tw = QFontMetrics(f_w).horizontalAdvance(t_txt)
-            tx = rect.right() - tw - 12.0
+            w_right = (self.btn_mic_compact_rect.left() - 4.0) if not self.btn_mic_compact_rect.isNull() else (rect.right() - 12.0)
+            tx = w_right - tw
             p.setPen(self._c("text", 235))
             p.drawText(QRectF(tx, rect.top(), tw + 2.0, rect.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, t_txt)
             icx = tx - 11.5
@@ -4112,7 +4646,18 @@ class LiquidIsland(QWidget):
                     p.restore()
 
                 if self._lyric_cur_text:
-                    lines_vis = self._wrap_lyric(self._lyric_cur_text, l_fm, l_rect.width())
+                    sub_txt = self._lyric_subs.get(self._lyric_cur_text.strip(), "") if self.lyrics_sub_mode != "off" else ""
+                    if sub_txt:
+                        sub_h = 13.5
+                        sub_rect = QRectF(l_rect.left(), l_rect.bottom() - sub_h, l_rect.width(), sub_h)
+                        l_rect = QRectF(l_rect.left(), l_rect.top(), l_rect.width(), max(16.0, l_rect.height() - sub_h))
+                        lines_vis = [l_fm.elidedText(self._lyric_cur_text, Qt.TextElideMode.ElideRight, int(l_rect.width()))]
+                        p.save()
+                        p.setOpacity(de * le)
+                        self._draw_fitted_sub(p, sub_rect, sub_txt, 6.8, 5.2, self._c("muted", 215), self._lyric_type_t)
+                        p.restore()
+                    else:
+                        lines_vis = self._wrap_lyric(self._lyric_cur_text, l_fm, l_rect.width())
                     line_count = len(lines_vis)
                     row_h = l_rect.height() / max(1, line_count)
 
@@ -4304,6 +4849,15 @@ class LiquidIsland(QWidget):
         btn_s = 22.0
         self.btn_close_rect = QRectF(rect.right() - pad - btn_s, header_y, btn_s, btn_s)
         self.btn_pin_rect = QRectF(self.btn_close_rect.left() - 6 - btn_s, header_y, btn_s, btn_s)
+        self.btn_mic_exp_rect = QRectF()
+        if self.privacy_indicator_enabled and (self.mic_active or self.cam_active):
+            self.btn_mic_exp_rect = QRectF(self.btn_pin_rect.left() - 6 - btn_s, header_y, btn_s, btn_s)
+            hov_m = self.hovered_btn == "mic"
+            p.setPen(QPen(self._c("border"), 0.9))
+            p.setBrush(self._c("surface_hov") if hov_m else self._c("surface"))
+            p.drawEllipse(self.btn_mic_exp_rect)
+            mcx, mcy = self.btn_mic_exp_rect.center().x(), self.btn_mic_exp_rect.center().y()
+            self._draw_privacy_glyph(p, mcx, mcy, self.mic_active, self.cam_active, self.mic_muted)
         self.btn_lang_rect = QRectF()
         self.btn_theme_rect = QRectF()
         self.btn_font_rect = QRectF()
@@ -4408,97 +4962,122 @@ class LiquidIsland(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(hp)
 
+    def _paint_music_lyrics_panel(self, p: QPainter, area: QRectF, playing: bool, has_media: bool, accent_c: QColor):
+        cov_rect = QRectF(area.left(), area.top() + 2, 28.0, 28.0)
+        self._draw_cover(p, cov_rect, 8.0)
+        self.btn_like_rect = QRectF(area.right() - 28.0, area.top() + 2.0, 28.0, 28.0)
+        self.btn_music_lyrics_rect = QRectF(area.right() - 62.0, area.top() + 2.0, 28.0, 28.0)
+        tx = cov_rect.right() + 10.0
+        tw = self.btn_music_lyrics_rect.left() - tx - 8.0
+        tf = self._font(8.8, QFont.Weight.DemiBold)
+        p.setFont(tf)
+        p.setPen(self._c("text"))
+        ttl = self.media.get("title") if has_media else "Нет трека"
+        p.drawText(QRectF(tx, area.top() + 1, tw, 16), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, QFontMetrics(tf).elidedText(ttl or "", Qt.TextElideMode.ElideRight, int(tw)))
+        af = self._font(7.0, QFont.Weight.Normal)
+        p.setFont(af)
+        p.setPen(self._c("muted"))
+        art = self.media.get("artist") if has_media else ""
+        p.drawText(QRectF(tx, area.top() + 16, tw, 14), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, QFontMetrics(af).elidedText(art or "", Qt.TextElideMode.ElideRight, int(tw)))
+        self._draw_music_lyrics_btn(p, self.btn_music_lyrics_rect, accent_c)
+        self._draw_music_like_btn(p, self.btn_like_rect, accent_c)
+
+        vp = QRectF(area.left(), area.top() + 33.0, area.width(), area.height() - 65.0)
+        p.save()
+        p.setClipRect(vp)
+        if self._lyric_lines:
+            row_h = 27.0
+            center_y = vp.top() + vp.height() * 0.44
+            c_txt = self._c("text")
+            c_mut = self._c("muted")
+            base_i = int(math.floor(self._lyric_scroll_y))
+            for idx in range(max(0, base_i - 2), min(len(self._lyric_lines), base_i + 4)):
+                ts, ltxt = self._lyric_lines[idx]
+                if not ltxt:
+                    ltxt = "· · ·"
+                dy = (idx - self._lyric_scroll_y) * row_h
+                ry = center_y + dy - row_h * 0.5
+                rr = QRectF(vp.left() + 4.0, ry, vp.width() - 8.0, row_h)
+                if rr.bottom() < vp.top() - 6 or rr.top() > vp.bottom() + 6:
+                    continue
+                dist = abs(idx - self._lyric_scroll_y)
+                focus = clamp(1.0 - dist, 0.0, 1.0)
+                fe = focus * focus * (3.0 - 2.0 * focus)
+                pt_sz = lerp(8.7, 11.4, fe)
+                edge_fade = min(1.0, max(0.0, (rr.center().y() - vp.top()) / 18.0), max(0.0, (vp.bottom() - rr.center().y()) / 18.0))
+                alpha = int(lerp(95.0, 252.0, fe) * edge_fade)
+                if alpha <= 4:
+                    continue
+                col = QColor(
+                    int(lerp(c_mut.red(), c_txt.red(), fe)),
+                    int(lerp(c_mut.green(), c_txt.green(), fe)),
+                    int(lerp(c_mut.blue(), c_txt.blue(), fe)),
+                    alpha,
+                )
+                lf = self._font(pt_sz, QFont.Weight.DemiBold if fe > 0.45 else QFont.Weight.Medium)
+                p.setFont(lf)
+                p.setPen(col)
+                el = QFontMetrics(lf).elidedText(ltxt, Qt.TextElideMode.ElideRight, int(rr.width()))
+                sub_exp = self._lyric_subs.get(ltxt.strip(), "") if (self.lyrics_sub_mode != "off" and fe > 0.65) else ""
+                if sub_exp:
+                    p.drawText(QRectF(rr.left(), rr.top() - 4.0, rr.width(), 17.0), Qt.AlignmentFlag.AlignCenter, el)
+                    self._draw_fitted_sub(p, QRectF(rr.left(), rr.top() + 13.0, rr.width(), 14.0), sub_exp, 7.2, 5.4, self._c("muted", int(alpha * 0.85)), self._lyric_type_t)
+                else:
+                    p.drawText(rr, Qt.AlignmentFlag.AlignCenter, el)
+                if rr.top() >= vp.top() and rr.bottom() <= vp.bottom():
+                    self._exp_lyric_rects.append((rr, ts))
+        else:
+            nf = self._font(9.0, QFont.Weight.Medium)
+            p.setFont(nf)
+            p.setPen(self._c("muted", 190))
+            p.drawText(vp, Qt.AlignmentFlag.AlignCenter, self._tr("no_lyrics"))
+        p.restore()
+
+        dur = int(self.media.get("duration") or 0)
+        pos_f = float(self.media.get("position") or 0.0)
+        if playing and dur > 0 and not self.is_scrubbing:
+            pos_f = min(float(dur), pos_f + (time.monotonic() - self._last_poll_time))
+        progress = self.scrub_ratio if (self.is_scrubbing and dur > 0) else (clamp(pos_f / dur, 0.0, 1.0) if dur > 0 else 0.0)
+        bar_y = area.bottom() - 27.0
+        bar_h = 5.0 if (self.bar_hover or self.is_scrubbing) else 3.5
+        bar_rect = QRectF(area.left(), bar_y, area.width(), bar_h)
+        self.bar_hit_rect = QRectF(area.left(), bar_y - 6.0, area.width(), 16.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._c("bar_bg"))
+        p.drawRoundedRect(bar_rect, bar_h * 0.5, bar_h * 0.5)
+        if progress > 0.003:
+            p.setBrush(self._c("bar_fg"))
+            p.drawRoundedRect(QRectF(bar_rect.left(), bar_rect.top(), max(bar_h, bar_rect.width() * progress), bar_h), bar_h * 0.5, bar_h * 0.5)
+        if (self.bar_hover or self.is_scrubbing) and dur > 0:
+            self._draw_bar_time_tooltip(p, bar_rect, self.scrub_ratio if self.is_scrubbing else self.bar_hover_ratio, dur)
+
+        ctrl_cy = area.bottom() - 10.0
+        cx = area.center().x()
+        self.btn_play_rect = QRectF(cx - 13, ctrl_cy - 13, 26, 26)
+        self.btn_prev_rect = QRectF(cx - 50, ctrl_cy - 11, 22, 22)
+        self.btn_next_rect = QRectF(cx + 28, ctrl_cy - 11, 22, 22)
+        self.btn_shuffle_rect = QRectF()
+        self.btn_repeat_rect = QRectF()
+        self._draw_glass_button(p, self.btn_prev_rect, "prev", False)
+        self._draw_glass_button(p, self.btn_play_rect, "pause" if playing else "play", True)
+        self._draw_glass_button(p, self.btn_next_rect, "next", False)
+
     def _paint_mode_music(self, p: QPainter, area: QRectF, now: float):
         has_media = bool(self.media.get("hasSession"))
         playing = self.media.get("status") == "Playing"
         accent_c = QColor(self._th().get("accent", "#D85A8A"))
         self._exp_lyric_rects = []
 
-        if self.music_lyrics_view:
-            cov_rect = QRectF(area.left(), area.top() + 2, 28.0, 28.0)
-            self._draw_cover(p, cov_rect, 8.0)
-            self.btn_like_rect = QRectF(area.right() - 28.0, area.top() + 2.0, 28.0, 28.0)
-            self.btn_music_lyrics_rect = QRectF(area.right() - 62.0, area.top() + 2.0, 28.0, 28.0)
-            tx = cov_rect.right() + 10.0
-            tw = self.btn_music_lyrics_rect.left() - tx - 8.0
-            tf = self._font(8.8, QFont.Weight.DemiBold)
-            p.setFont(tf)
-            p.setPen(self._c("text"))
-            ttl = self.media.get("title") if has_media else "Нет трека"
-            p.drawText(QRectF(tx, area.top() + 1, tw, 16), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, QFontMetrics(tf).elidedText(ttl or "", Qt.TextElideMode.ElideRight, int(tw)))
-            af = self._font(7.0, QFont.Weight.Normal)
-            p.setFont(af)
-            p.setPen(self._c("muted"))
-            art = self.media.get("artist") if has_media else ""
-            p.drawText(QRectF(tx, area.top() + 16, tw, 14), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, QFontMetrics(af).elidedText(art or "", Qt.TextElideMode.ElideRight, int(tw)))
-            self._draw_music_lyrics_btn(p, self.btn_music_lyrics_rect, accent_c)
-            self._draw_music_like_btn(p, self.btn_like_rect, accent_c)
-
-            vp = QRectF(area.left(), area.top() + 34.0, area.width(), area.height() - 68.0)
-            p.save()
-            p.setClipRect(vp)
-            if self._lyric_lines:
-                row_h = 22.0
-                center_y = vp.top() + vp.height() * 0.42
-                cur_idx = self._lyric_cur_idx
-                base_i = int(math.floor(self._lyric_scroll_y))
-                for idx in range(max(0, base_i - 2), min(len(self._lyric_lines), base_i + 5)):
-                    ts, ltxt = self._lyric_lines[idx]
-                    if not ltxt:
-                        ltxt = "· · ·"
-                    dy = (idx - self._lyric_scroll_y) * row_h
-                    ry = center_y + dy - row_h * 0.5
-                    rr = QRectF(vp.left() + 4.0, ry, vp.width() - 8.0, row_h)
-                    if rr.bottom() < vp.top() - 4 or rr.top() > vp.bottom() + 4:
-                        continue
-                    dist = abs(idx - self._lyric_scroll_y)
-                    is_cur = idx == cur_idx
-                    alpha = int(clamp(250 - dist * 92, 42, 250))
-                    edge_fade = min(1.0, max(0.0, (rr.center().y() - vp.top()) / 16.0), max(0.0, (vp.bottom() - rr.center().y()) / 16.0))
-                    alpha = int(alpha * edge_fade)
-                    if alpha <= 4:
-                        continue
-                    lf = self._font(9.2 if is_cur else 7.9, QFont.Weight.DemiBold if is_cur else QFont.Weight.Medium)
-                    p.setFont(lf)
-                    p.setPen(self._c("text", alpha) if is_cur else self._c("muted", alpha))
-                    el = QFontMetrics(lf).elidedText(ltxt, Qt.TextElideMode.ElideRight, int(rr.width()))
-                    p.drawText(rr, Qt.AlignmentFlag.AlignCenter, el)
-                    if rr.top() >= vp.top() and rr.bottom() <= vp.bottom():
-                        self._exp_lyric_rects.append((rr, ts))
-            else:
-                nf = self._font(8.3, QFont.Weight.Medium)
-                p.setFont(nf)
-                p.setPen(self._c("muted", 190))
-                p.drawText(vp, Qt.AlignmentFlag.AlignCenter, self._tr("no_lyrics"))
-            p.restore()
-
-            dur = int(self.media.get("duration") or 0)
-            pos_f = float(self.media.get("position") or 0.0)
-            if playing and dur > 0 and not self.is_scrubbing:
-                pos_f = min(float(dur), pos_f + (time.monotonic() - self._last_poll_time))
-            progress = self.scrub_ratio if (self.is_scrubbing and dur > 0) else (clamp(pos_f / dur, 0.0, 1.0) if dur > 0 else 0.0)
-            bar_y = area.bottom() - 28.0
-            bar_h = 5.0 if (self.bar_hover or self.is_scrubbing) else 3.5
-            bar_rect = QRectF(area.left(), bar_y, area.width(), bar_h)
-            self.bar_hit_rect = QRectF(area.left(), bar_y - 6.0, area.width(), 16.0)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(self._c("bar_bg"))
-            p.drawRoundedRect(bar_rect, bar_h * 0.5, bar_h * 0.5)
-            if progress > 0.003:
-                p.setBrush(self._c("bar_fg"))
-                p.drawRoundedRect(QRectF(bar_rect.left(), bar_rect.top(), max(bar_h, bar_rect.width() * progress), bar_h), bar_h * 0.5, bar_h * 0.5)
-
-            ctrl_cy = area.bottom() - 10.0
-            cx = area.center().x()
-            self.btn_play_rect = QRectF(cx - 13, ctrl_cy - 13, 26, 26)
-            self.btn_prev_rect = QRectF(cx - 50, ctrl_cy - 11, 22, 22)
-            self.btn_next_rect = QRectF(cx + 28, ctrl_cy - 11, 22, 22)
-            self.btn_shuffle_rect = QRectF()
-            self.btn_repeat_rect = QRectF()
-            self._draw_glass_button(p, self.btn_prev_rect, "prev", False)
-            self._draw_glass_button(p, self.btn_play_rect, "pause" if playing else "play", True)
-            self._draw_glass_button(p, self.btn_next_rect, "next", False)
+        mt = clamp(self._music_lyr_t, 0.0, 1.0)
+        me = mt * mt * (3.0 - 2.0 * mt)
+        if me >= 0.995:
+            self._paint_music_lyrics_panel(p, area, playing, has_media, accent_c)
             return
+
+        if me > 0.005:
+            p.save()
+            p.setOpacity(1.0 - me)
+            p.translate(0.0, -8.0 * me)
 
         cov_size = 62.0
         cov_rect = QRectF(area.left(), area.top() + 2, cov_size, cov_size)
@@ -4572,6 +5151,8 @@ class LiquidIsland(QWidget):
             if self.bar_hover or self.is_scrubbing:
                 p.setBrush(self._c("bar_fg", 255))
                 p.drawEllipse(QPointF(bar_rect.left() + fill_w, bar_rect.center().y()), 5.5, 5.5)
+        if (self.bar_hover or self.is_scrubbing) and dur > 0:
+            self._draw_bar_time_tooltip(p, bar_rect, self.scrub_ratio if self.is_scrubbing else self.bar_hover_ratio, dur)
 
         time_font = self._font(6.8, QFont.Weight.Normal)
         p.setFont(time_font)
@@ -4652,6 +5233,14 @@ class LiquidIsland(QWidget):
 
         self._draw_music_lyrics_btn(p, self.btn_music_lyrics_rect, accent_c)
         self._draw_music_like_btn(p, self.btn_like_rect, accent_c)
+
+        if me > 0.005:
+            p.restore()
+            p.save()
+            p.setOpacity(me)
+            p.translate(0.0, 8.0 * (1.0 - me))
+            self._paint_music_lyrics_panel(p, area, playing, has_media, accent_c)
+            p.restore()
 
     def _paint_mode_shelf(self, p: QPainter, area: QRectF):
         self.shelf_card_rects = []
@@ -4864,11 +5453,96 @@ class LiquidIsland(QWidget):
         ed.setFocus()
 
     def _paint_mode_timer(self, p: QPainter, area: QRectF):
-        t_str = fmt_time(int(math.ceil(self.timer_remaining)))
         cx = area.center().x()
-        self.timer_display_rect = QRectF(cx - 76, area.top() + 2, 152, 46)
-        self.btn_timer_minus = QRectF(cx - 126, area.top() + 12, 40, 26)
-        self.btn_timer_plus = QRectF(cx + 86, area.top() + 12, 40, 26)
+        seg_w = 186.0
+        seg_h = 20.0
+        seg_r = QRectF(cx - seg_w * 0.5, area.top() - 1.0, seg_w, seg_h)
+        p.setBrush(self._c("surface"))
+        p.setPen(QPen(self._c("border"), 0.8))
+        p.drawRoundedRect(seg_r, 10.0, 10.0)
+        self.btn_t_seg_timer = QRectF(seg_r.left() + 2.0, seg_r.top() + 2.0, seg_w * 0.5 - 2.0, seg_h - 4.0)
+        self.btn_t_seg_sw = QRectF(seg_r.center().x(), seg_r.top() + 2.0, seg_w * 0.5 - 2.0, seg_h - 4.0)
+        act_seg = self.btn_t_seg_timer if self.timer_submode == "timer" else self.btn_t_seg_sw
+        p.setBrush(self._c("surface_act"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(act_seg, 8.0, 8.0)
+        p.setFont(self._font(6.7, QFont.Weight.DemiBold))
+        p.setPen(self._c("text") if self.timer_submode == "timer" else self._c("muted"))
+        p.drawText(self.btn_t_seg_timer, Qt.AlignmentFlag.AlignCenter, self._tr("timer_sub_t"))
+        p.setPen(self._c("text") if self.timer_submode == "stopwatch" else self._c("muted"))
+        p.drawText(self.btn_t_seg_sw, Qt.AlignmentFlag.AlignCenter, self._tr("timer_sub_sw"))
+
+        if self.timer_submode == "stopwatch":
+            self.timer_preset_rects = {}
+            self.btn_timer_minus = QRectF()
+            self.btn_timer_plus = QRectF()
+            self.timer_display_rect = QRectF()
+            tot = max(0.0, self.sw_elapsed)
+            mins_i = int(tot // 60)
+            secs_i = int(tot % 60)
+            tenths = int((tot * 10) % 10)
+            sw_str = f"{mins_i:02d}:{secs_i:02d}.{tenths}"
+            p.setFont(self._font(23.5, QFont.Weight.DemiBold))
+            p.setPen(self._c("text"))
+            p.drawText(QRectF(cx - 95, area.top() + 22, 190, 40), Qt.AlignmentFlag.AlignCenter, sw_str)
+
+            lap_y = area.top() + 68.0
+            if self.sw_laps:
+                show_laps = self.sw_laps[:3]
+                lw, lh, lg = 98.0, 23.0, 6.0
+                tw_l = len(show_laps) * lw + (len(show_laps) - 1) * lg
+                lx = cx - tw_l * 0.5
+                p.setFont(self._font(6.9, QFont.Weight.Medium))
+                for i, lv in enumerate(show_laps):
+                    lnum = len(self.sw_laps) - i
+                    lm, ls, lt = int(lv // 60), int(lv % 60), int((lv * 10) % 10)
+                    lr = QRectF(lx, lap_y, lw, lh)
+                    p.setBrush(self._c("surface"))
+                    p.setPen(QPen(self._c("border"), 0.8))
+                    p.drawRoundedRect(lr, 11.5, 11.5)
+                    p.setPen(self._c("text", 215))
+                    p.drawText(lr, Qt.AlignmentFlag.AlignCenter, f"#{lnum}  {lm:02d}:{ls:02d}.{lt}")
+                    lx += lw + lg
+            else:
+                p.setFont(self._font(7.2, QFont.Weight.Normal))
+                p.setPen(self._c("muted", 190))
+                p.drawText(QRectF(area.left() + 12, lap_y, area.width() - 24, 23.0), Qt.AlignmentFlag.AlignCenter, self._tr("sw_hint"))
+
+            by = area.bottom() - 32.0
+            self.btn_timer_toggle = QRectF(cx - 126, by, 102, 30)
+            self.btn_sw_lap = QRectF(cx - 16, by, 68, 30)
+            self.btn_timer_reset = QRectF(cx + 60, by, 68, 30)
+
+            hov_t = self.hovered_btn == "timer_toggle"
+            p.setBrush(self._c("surface_hov") if hov_t else self._c("surface_act"))
+            p.setPen(QPen(self._c("border"), 1.0))
+            p.drawRoundedRect(self.btn_timer_toggle, 15.0, 15.0)
+            p.setFont(self._font(7.9, QFont.Weight.DemiBold))
+            p.setPen(self._c("text"))
+            p.drawText(self.btn_timer_toggle, Qt.AlignmentFlag.AlignCenter, self._tr("pause") if self.sw_running else self._tr("start"))
+
+            hov_l = self.hovered_btn == "sw_lap"
+            p.setBrush(self._c("surface_hov") if hov_l else self._c("surface"))
+            p.setPen(QPen(self._c("border"), 0.9))
+            p.drawRoundedRect(self.btn_sw_lap, 15.0, 15.0)
+            p.setFont(self._font(7.5, QFont.Weight.Medium))
+            p.setPen(self._c("text", 220 if self.sw_elapsed > 0.05 else 110))
+            p.drawText(self.btn_sw_lap, Qt.AlignmentFlag.AlignCenter, self._tr("lap"))
+
+            hov_r = self.hovered_btn == "timer_reset"
+            p.setBrush(self._c("surface_hov") if hov_r else self._c("surface"))
+            p.setPen(QPen(self._c("border"), 0.9))
+            p.drawRoundedRect(self.btn_timer_reset, 15.0, 15.0)
+            p.setFont(self._font(7.5, QFont.Weight.Medium))
+            p.setPen(self._c("text", 215))
+            p.drawText(self.btn_timer_reset, Qt.AlignmentFlag.AlignCenter, self._tr("reset"))
+            return
+
+        self.btn_sw_lap = QRectF()
+        t_str = fmt_time(int(math.ceil(self.timer_remaining)))
+        self.timer_display_rect = QRectF(cx - 76, area.top() + 20, 152, 40)
+        self.btn_timer_minus = QRectF(cx - 126, area.top() + 27, 40, 26)
+        self.btn_timer_plus = QRectF(cx + 86, area.top() + 27, 40, 26)
 
         p.setFont(self._font(7.4, QFont.Weight.DemiBold))
         for rect, lbl in ((self.btn_timer_minus, self._tr("minus_1m")), (self.btn_timer_plus, self._tr("plus_1m"))):
@@ -4878,25 +5552,13 @@ class LiquidIsland(QWidget):
             p.setPen(self._c("text", 215))
             p.drawText(rect, Qt.AlignmentFlag.AlignCenter, lbl)
 
-        p.setFont(self._font(25.0, QFont.Weight.DemiBold))
+        p.setFont(self._font(23.5, QFont.Weight.DemiBold))
         flashing = time.monotonic() < self.timer_finished_flash
         p.setPen(QColor(45, 210, 120, 245) if flashing else self._c("text"))
         p.drawText(self.timer_display_rect, Qt.AlignmentFlag.AlignCenter, t_str)
 
-        if self.timer_focus_mode:
-            bf = self._font(6.5, QFont.Weight.DemiBold)
-            p.setFont(bf)
-            blbl = self._tr("break_lbl") if self.timer_focus_phase == "break" else self._tr("focus_lbl")
-            bw = QFontMetrics(bf).horizontalAdvance(blbl) + 14.0
-            br = QRectF(area.right() - bw - 4.0, area.top() + 2.0, bw, 16.0)
-            p.setBrush(self._c("surface_act"))
-            p.setPen(QPen(self._c("border"), 0.8))
-            p.drawRoundedRect(br, 8.0, 8.0)
-            p.setPen(self._c("text", 230))
-            p.drawText(br, Qt.AlignmentFlag.AlignCenter, blbl)
-
         ratio = clamp(self.timer_remaining / max(1, self.timer_total), 0.0, 1.0)
-        bar_rect = QRectF(area.left() + 20, area.top() + 54, area.width() - 40, 4.0)
+        bar_rect = QRectF(area.left() + 20, area.top() + 62, area.width() - 40, 4.0)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(self._c("bar_bg"))
         p.drawRoundedRect(bar_rect, 2.0, 2.0)
@@ -4904,35 +5566,29 @@ class LiquidIsland(QWidget):
             p.setBrush(self._c("bar_fg"))
             p.drawRoundedRect(QRectF(bar_rect.left(), bar_rect.top(), max(4.0, bar_rect.width() * ratio), 4.0), 2.0, 2.0)
 
-        presets = [
-            (5, f"5{self._tr('m_unit')}"),
-            (15, f"15{self._tr('m_unit')}"),
-            (25, f"25{self._tr('m_unit')}"),
-            (45, f"45{self._tr('m_unit')}"),
-            ("focus", "25/5"),
-        ]
-        pw, ph, gap = 58.0, 25.0, 7.0
+        presets = [5, 15, 25, 45]
+        pw, ph, gap = 64.0, 24.0, 8.0
         total_w = len(presets) * pw + (len(presets) - 1) * gap
         px = area.center().x() - total_w * 0.5
-        py = area.top() + 70.0
+        py = area.top() + 74.0
         self.timer_preset_rects = {}
         p.setFont(self._font(7.4, QFont.Weight.Medium))
 
-        for key_p, lbl_p in presets:
+        for mins in presets:
             pr = QRectF(px, py, pw, ph)
-            self.timer_preset_rects[key_p] = pr
-            selected = self.timer_focus_mode if key_p == "focus" else (not self.timer_focus_mode and self.timer_total == key_p * 60)
-            hov = self.hovered_btn == f"preset:{key_p}"
+            self.timer_preset_rects[mins] = pr
+            selected = self.timer_total == mins * 60
+            hov = self.hovered_btn == f"preset:{mins}"
             p.setBrush(self._c("surface_act") if selected else (self._c("surface_hov") if hov else self._c("surface")))
             p.setPen(QPen(self._c("border"), 0.9))
-            p.drawRoundedRect(pr, 12.5, 12.5)
+            p.drawRoundedRect(pr, 12.0, 12.0)
             p.setPen(self._c("text") if selected else self._c("muted"))
-            p.drawText(pr, Qt.AlignmentFlag.AlignCenter, lbl_p)
+            p.drawText(pr, Qt.AlignmentFlag.AlignCenter, f"{mins}{self._tr('m_unit')}")
             px += pw + gap
 
-        by = area.bottom() - 34.0
-        self.btn_timer_toggle = QRectF(area.center().x() - 112, by, 132, 32)
-        self.btn_timer_reset = QRectF(area.center().x() + 28, by, 84, 32)
+        by = area.bottom() - 32.0
+        self.btn_timer_toggle = QRectF(area.center().x() - 112, by, 132, 30)
+        self.btn_timer_reset = QRectF(area.center().x() + 28, by, 84, 30)
 
         hov_t = self.hovered_btn == "timer_toggle"
         p.setBrush(self._c("surface_hov") if hov_t else self._c("surface_act"))
